@@ -54,10 +54,19 @@ struct TagxTag {
 
 // Reads the tags of an index entry, whose control bytes are at d[start] and
 // tag values follow them, up to end. Returns where the values stopped.
+// The control bytes say which tags are present, and how many values each
+// has. For a tag with all the bits of a multi-bit mask set, the size in
+// bytes of its values is given instead, before the values of all the tags.
 size_t readTagMap( const std::string & d, const std::vector<TagxTag> & tagxTags, u32 controlByteCount,
                  size_t start, size_t end, IndexEntry & entry ) {
     const uint8_t * data = (const uint8_t *)d.data();
     size_t pos = start + controlByteCount;
+    struct Present {
+        uint8_t tag;
+        bool inBytes; // count is a size in bytes, not a number of values
+        u32 count;
+    };
+    std::vector<Present> present;
     u32 cbIndex = 0;
     for ( const TagxTag & tg : tagxTags ) {
         if ( cbIndex >= controlByteCount )
@@ -69,22 +78,29 @@ size_t readTagMap( const std::string & d, const std::vector<TagxTag> & tagxTags,
         u32 bits = data[start + cbIndex] & tg.bitmask;
         if ( bits == 0 )
             continue; // tag absent
-        std::vector<u32> & values = entry.tags[tg.tag];
-        u32 v;
+        Present p = { tg.tag, false, 0 };
         if ( bits == tg.bitmask && (tg.bitmask & (tg.bitmask - 1)) != 0 ) {
-            // All the bits of a multi-bit mask: the values' size in bytes comes first
-            u32 bytes;
-            if ( !readVwi(data, end, pos, bytes) )
-                break;
-            size_t stop = std::min(end, pos + bytes);
-            while ( pos < stop && readVwi(data, stop, pos, v) )
-                values.push_back(v);
+            p.inBytes = true;
+            if ( !readVwi(data, end, pos, p.count) )
+                return pos;
         } else {
-            // Otherwise the bits give how many sets of values there are
+            // the bits give how many sets of values there are
             u32 sets = bits;
             for ( u32 m = tg.bitmask; !(m & 1); m >>= 1 )
                 sets >>= 1;
-            for ( u32 i = 0; i < sets * tg.numOfValues && readVwi(data, end, pos, v); i++ )
+            p.count = sets * tg.numOfValues;
+        }
+        present.push_back(p);
+    }
+    for ( const Present & p : present ) {
+        std::vector<u32> & values = entry.tags[p.tag];
+        u32 v;
+        if ( p.inBytes ) {
+            size_t stop = std::min(end, pos + p.count);
+            while ( pos < stop && readVwi(data, stop, pos, v) )
+                values.push_back(v);
+        } else {
+            for ( u32 i = 0; i < p.count && readVwi(data, end, pos, v); i++ )
                 values.push_back(v);
         }
     }
@@ -111,39 +127,26 @@ bool readVwi( const uint8_t * data, size_t size, size_t & pos, u32 & value ) {
 size_t trimTrailingEntries( const char * data, size_t size, u32 extraFlags ) {
     const uint8_t * d = (const uint8_t *)data;
     size_t end = size;
-    for ( u32 flag = 0x8000; flag; flag >>= 1 ) {
+    // Trailing entries (flags 0x2 to 0x8000), each ending with its size,
+    // written backwards: 7 bits per byte from the last one, up to the one
+    // with its top bit set
+    for ( u32 flag = 0x8000; flag > 1; flag >>= 1 ) {
         if ( !(extraFlags & flag) )
             continue;
-        if ( end == 0 )
-            break;
-        u32 n = d[end-1];
-        if ( flag == 1 ) {
-            // Multibyte overlap: drop the count byte, then the bytes of the
-            // character continued in the next record
-            n &= 3;
-            end--;
-            //CRLog::trace("block %d: removing %d bytes of multibyte character", index, n);
-            for ( u32 i = n; i > 0 && end > 0; i-- ) {
-                uint8_t b = d[end-1];
-                if ( !(b & 0x80) )
-                    break;
-                end--;
-                if ( (b & 0xC0) != 0x80 )
-                    break;
-            }
-        } else {
-            // Trailing entry, ending with its size
-            if ( !(n & 0x80) ) {
-                u32 n2 = end >= 2 ? d[end-2] : 0;
-                n = (n & 0x7F) | ((n2 & 0x7F) << 16);
-            } else {
-                n &= 0x7F;
-            }
-            if ( n > 0 && end >= n ) {
-                //CRLog::trace("block %d: removing %d bytes of extra data type %d", index, n, flag);
-                end -= n;
-            }
+        u32 n = 0;
+        for ( u32 shift = 0, i = end; i > 0 && shift < 28; shift += 7 ) {
+            uint8_t b = d[--i];
+            n |= (u32)(b & 0x7F) << shift;
+            if ( b & 0x80 )
+                break;
         }
+        end = n > end ? 0 : end - n;
+    }
+    // Multibyte overlap (flag 0x1): the bytes of a character continued in
+    // the next record, then their count (in the low 2 bits of the last byte)
+    if ( (extraFlags & 1) && end > 0 ) {
+        size_t n = (d[end-1] & 3) + 1;
+        end = n > end ? 0 : end - n;
     }
     return end;
 }
@@ -171,8 +174,8 @@ void palmdocUnpack( const char * src, size_t size, std::string & out ) {
             u32 m = ((u32)c << 8) | (uint8_t)src[i++];
             size_t dist = (m >> 3) & 0x7FF;
             size_t len = (m & 7) + 3;
-            if ( dist > out.size() - base ) {
-                // before the start of the record
+            if ( dist == 0 || dist > out.size() - base ) {
+                // to nothing, or to before the start of the record
                 out.append(len, '?');
                 //CRLog::trace("wrong offset");
                 continue;

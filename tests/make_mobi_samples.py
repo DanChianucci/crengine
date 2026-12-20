@@ -5,6 +5,8 @@ Every file is written from scratch here (no third-party content), and each
 one exercises a specific case of the Mobipocket and KF8 importers:
 
   mobi-control.mobi           MOBI 6 with none of the cases below (a control)
+  mobi-trailing-entry.mobi    MOBI 6, a 200-byte trailing entry per text record
+  mobi-indx-bytelength.mobi   MOBI 6, NCX index with a tag given as a byte length
   mobi-huffcdic.mobi          MOBI 6, HUFF/CDIC compressed text (variable length
                               codes, compressed dictionary entries, several
                               CDIC records)
@@ -330,8 +332,10 @@ def mobi6_html(title, intro, repeat=6):
     return ''.join(parts).encode(), offsets
 
 
-def build_mobi6(title, intro, *, compression=2, huff=None, ncx_builder=None):
-    """huff: (phrases, compound phrases) for HUFF/CDIC compression."""
+def build_mobi6(title, intro, *, compression=2, huff=None, extra=b'', extra_flags=0,
+                ncx_builder=None):
+    """huff: (phrases, compound phrases) for HUFF/CDIC compression. extra: a
+    trailing entry for each text record, as extra_flags says."""
     text, offsets = mobi6_html(title, intro)
     chunks = split_text(text)
     if huff is not None:
@@ -339,6 +343,9 @@ def build_mobi6(title, intro, *, compression=2, huff=None, ncx_builder=None):
         text_recs = [huff.compress(c) for c in chunks]
     else:
         text_recs = [palmdoc_literal(c) for c in chunks]
+    if extra_flags & 1:
+        text_recs = [r + b'\0' for r in text_recs]  # multibyte entry: no overlap bytes
+    text_recs = [r + extra for r in text_recs]
     records = [None] + text_recs
     first_non_book = len(records)
     huff_info = (0, 0)
@@ -354,8 +361,8 @@ def build_mobi6(title, intro, *, compression=2, huff=None, ncx_builder=None):
     records.append(eof())
     records[0] = record0(title=title, version=6, compression=compression,
                          text_length=len(text), text_records=len(chunks),
-                         first_non_book=first_non_book, ncx=ncx, huff=huff_info,
-                         first_resource=first_resource)
+                         first_non_book=first_non_book, extra_flags=extra_flags, ncx=ncx,
+                         huff=huff_info, first_resource=first_resource)
     return pdb(title.replace(' ', '_'), records)
 
 
@@ -415,6 +422,27 @@ def default_ncx(offsets):
     for k, off in enumerate(offsets):
         vals = vwi(off) + vwi(100) + vwi(title_offs[k]) + vwi(0)
         entries.append((b'%d' % k, 0x0F, vals))
+    return indx_records(entries, tagx) + [bytes(cncx)]
+
+
+def bytelength_ncx(offsets):
+    """An NCX index where tag 6 has a 2-bit mask with both bits set: the size
+    in bytes of its values is given instead, before the values of all the tags."""
+    titles = [h for h, _ in CHAPTERS]
+    cncx = bytearray()
+    title_offs = []
+    for t in titles:
+        title_offs.append(len(cncx))
+        b = t.encode()
+        cncx += _cncx_len(len(b)) + b
+    tagx = [(1, 1, 0x01, 0), (2, 1, 0x02, 0), (3, 1, 0x04, 0), (4, 1, 0x08, 0),
+            (6, 2, 0x30, 0), (0, 0, 0, 1)]
+    entries = []
+    for k, off in enumerate(offsets):
+        tag6 = vwi(k) + vwi(0)
+        # [size of the tag 6 values] [tags 1 to 4] [tag 6 values]
+        vals = vwi(len(tag6)) + vwi(off) + vwi(100) + vwi(title_offs[k]) + vwi(0) + tag6
+        entries.append((b'%d' % k, 0x3F, vals))
     return indx_records(entries, tagx) + [bytes(cncx)]
 
 
@@ -638,6 +666,22 @@ def main():
         'A plain MOBI 6 file: PalmDOC text, no trailing entries, a plain NCX index. '
         'It should look the same with the old and the new code.',
         ncx_builder=default_ncx)
+
+    junk = (b'[TRAILING ENTRY: should not be shown] ' * 6)[:198]
+    entry = junk + bytes([0x81, 0x48])  # its size, 200 = 1 * 128 + 72, written backwards
+    assert len(entry) == 200
+    files['mobi-trailing-entry.mobi'] = build_mobi6(
+        'Trailing Entry Sample',
+        'Each text record of this MOBI 6 file ends with a 200-byte trailing entry '
+        '(extra data flags 0x3). Real ones hold binary indexing data; here it is '
+        'readable text so you can spot it if it leaks into the book.',
+        extra=entry, extra_flags=0x3, ncx_builder=default_ncx)
+
+    files['mobi-indx-bytelength.mobi'] = build_mobi6(
+        'INDX Byte Length Sample',
+        'The table of contents index of this MOBI 6 file has a tag whose values '
+        'are given as a size in bytes. The TOC should list the three chapters.',
+        ncx_builder=bytelength_ncx)
 
     phrases = [w.encode() for w in (
         ' the ', ' and ', '<p>', '</p>', ' of ', ' he ', ' was ', ' his ',

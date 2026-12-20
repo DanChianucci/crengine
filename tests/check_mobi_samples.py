@@ -34,8 +34,9 @@ import tempfile
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BOOKS = ['mobi-control.mobi', 'mobi-huffcdic.mobi', 'kf8-textlength.azw3',
-         'kf8-structure.azw3', 'kf8-insertpos.azw3']
+BOOKS = ['mobi-control.mobi', 'mobi-trailing-entry.mobi', 'mobi-indx-bytelength.mobi',
+         'mobi-huffcdic.mobi', 'kf8-textlength.azw3', 'kf8-structure.azw3',
+         'kf8-insertpos.azw3']
 # kf8-insertpos is kf8-structure with its fragment insert positions inside a
 # tag: re-anchored, its contents are those of kf8-structure. KindleUnpack and
 # libmobi don't re-anchor them (they leave the end of the tag in the text), so

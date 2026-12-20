@@ -77,3 +77,24 @@ and a dictionary spread over three CDIC records.
 | 3.5 | Open the table of contents | "Chapter One", "Chapter Two", and "The Link Target" nested under "Chapter Two" |
 | 3.6 | Look at the book in the file browser's cover view | The checkerboard is its cover |
 | 3.7 | Open `kf8-insertpos.azw3`, and repeat 3.2–3.5 | Same results: its fragment insert positions fall inside the `<body>` tag, and get re-anchored after it |
+
+## 4. Trailing entries
+
+Each text record of `mobi-trailing-entry.mobi` ends with a 200-byte trailing
+entry, whose size takes two bytes. Its content is readable text, so that it can
+be spotted if it leaks.
+
+| Step | Action | Expected result |
+|------|--------|-----------------|
+| 4.1 | Open `mobi-trailing-entry.mobi` | No "[TRAILING ENTRY: should not be shown]" anywhere |
+| 4.2 | Read to the end | No paragraph cut short where a record ends (e.g., "the great le"); the book ends with "THE END" |
+
+## 5. INDX tags given as a size in bytes
+
+The table of contents index of `mobi-indx-bytelength.mobi` has a tag whose
+values are given as a size in bytes, which comes before the values of all the
+tags of an entry.
+
+| Step | Action | Expected result |
+|------|--------|-----------------|
+| 5.1 | Open `mobi-indx-bytelength.mobi`, then the table of contents | Three chapters, each going to its heading (not an empty table of contents) |
