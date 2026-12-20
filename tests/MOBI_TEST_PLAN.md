@@ -59,6 +59,7 @@ and a dictionary spread over three CDIC records.
 |------|--------|-----------------|
 | 2.1 | Open `mobi-huffcdic.mobi` | The title page reads "If you can read this, it was decompressed.", followed by three chapters (not just the database name) |
 | 2.2 | Open the table of contents | Three chapters (not a single junk entry) |
+| 2.3 | Open `mobi-huffbomb.mobi` | Fails at once, without using much memory: its 5 KB would expand to about 3.5 TB of text |
 
 ## 3. KF8 (AZW3)
 

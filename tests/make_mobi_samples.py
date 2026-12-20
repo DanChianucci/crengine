@@ -359,6 +359,48 @@ def build_mobi6(title, intro, *, compression=2, huff=None, ncx_builder=None):
     return pdb(title.replace(' ', '_'), records)
 
 
+def build_huff_bomb(title):
+    """A small MOBI 6 file whose HUFF/CDIC text would expand to terabytes.
+
+    Every code is 3 bits long (code c stands for phrase 7 - c). Phrase 0 is
+    "A", and phrases 1 to 4 are compressed, each one being 512 bytes of the
+    code of the one before: 1365 of them. The text, a single code for phrase
+    4, would then be 1365^4 "A"s (about 3.5 TB). Readers must give up rather
+    than run out of memory. Phrases 5 to 7 are empty (the text's padding is
+    code 0, phrase 7)."""
+    def repeated(code, nbytes):
+        bits = format(code, '03b') * (nbytes * 8 // 3)
+        bits += '0' * (nbytes * 8 - len(bits))
+        return int(bits, 2).to_bytes(nbytes, 'big')
+
+    t1 = [(7 << 8) | 0x80 | 3] * 256  # all codes: 3 bits, known from the first 8
+    t2 = [0] * 64
+    be = struct.pack('>256I', *t1) + struct.pack('>64I', *t2)
+    le = struct.pack('<256I', *t1) + struct.pack('<64I', *t2)
+    huff = b'HUFF' + struct.pack('>IIIII', 0x18, 24, 24 + 1024,
+                                 24 + len(be), 24 + len(be) + 1024) + be + le
+
+    phrases = [(True, b'A')] + [(False, repeated(7 - k, 512)) for k in range(4)]
+    phrases += [(True, b'')] * 3
+    table, body = b'', b''
+    for literal, data in phrases:
+        table += struct.pack('>H', 2 * len(phrases) + len(body))
+        body += struct.pack('>H', (0x8000 if literal else 0) | len(data)) + data
+    cdic = b'CDIC' + struct.pack('>III', 16, len(phrases), 3) + table + body
+
+    text = bytes([0b01100000])  # phrase 4 (code 3), then padding
+    records = [None, text]
+    first_non_book = len(records)
+    records += [huff, cdic]
+    first_resource = len(records)
+    records.append(eof())
+    records[0] = record0(title=title, version=6, compression=17480,
+                         text_length=4096, text_records=1,
+                         first_non_book=first_non_book, huff=(2, 2),
+                         first_resource=first_resource)
+    return pdb(title.replace(' ', '_'), records)
+
+
 def default_ncx(offsets):
     """A plain NCX index, as kindlegen writes it: single-bit tag masks."""
     titles = [h for h, _ in CHAPTERS]
@@ -611,6 +653,9 @@ def main():
         'This MOBI 6 file uses HUFF/CDIC compression (type 17480), as some '
         'Amazon-made files do. If you can read this, it was decompressed.',
         compression=17480, huff=(phrases, compound), ncx_builder=default_ncx)
+
+    # Not checked with the other readers: they have no such limits.
+    files['mobi-huffbomb.mobi'] = build_huff_bomb('HUFF CDIC Bomb')
 
     files['kf8-textlength.azw3'] = build_kf8('KF8 Text Length Sample')
 
