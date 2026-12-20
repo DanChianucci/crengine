@@ -174,8 +174,8 @@ void palmdocUnpack( const char * src, size_t size, std::string & out ) {
             u32 m = ((u32)c << 8) | (uint8_t)src[i++];
             size_t dist = (m >> 3) & 0x7FF;
             size_t len = (m & 7) + 3;
-            if ( dist > out.size() - base ) {
-                // before the start of the record
+            if ( dist == 0 || dist > out.size() - base ) {
+                // to nothing, or to before the start of the record
                 out.append(len, '?');
                 //CRLog::trace("wrong offset");
                 continue;
