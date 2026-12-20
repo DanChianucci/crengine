@@ -437,16 +437,18 @@ def kf8_skeleton_index(skels):
             + [b'\0' * 4])
 
 
-def kf8_fragment_index(frags, bad_insert=False):
+def kf8_fragment_index(frags):
     """Fragment INDX and its CNCX. frags: (insert position in flow 0, file
-    number, length), the label of each entry being its insert position."""
+    number, length), the label of each entry being its insert position. The
+    offset of a fragment counts from the end of its file's skeleton."""
     pool, offs = cncx_pool(["P-//*[@aid='0']"])
     entries = []
-    pos = 0
+    pos, lastfile = 0, None
     for seq, (insert, filenum, length) in enumerate(frags):
+        if filenum != lastfile:
+            pos, lastfile = 0, filenum
         entries.append((b'%010d' % insert, 0x0F,
-                        vwi(offs[0]) + vwi(filenum) + vwi(seq) + vwi(0 if bad_insert else pos)
-                        + vwi(length)))
+                        vwi(offs[0]) + vwi(filenum) + vwi(seq) + vwi(pos) + vwi(length)))
         pos += length
     return indx_records(entries, [(2, 1, 0x01, 0), (3, 1, 0x02, 0), (4, 1, 0x04, 0),
                                   (6, 2, 0x08, 0), (0, 0, 0, 1)]) + [pool]
@@ -547,7 +549,7 @@ def build_kf8_structure(title, bad_insert=False):
     skel_idx = len(records)
     records += kf8_skeleton_index(skels)
     frag_idx = len(records)
-    records += kf8_fragment_index(frags, bad_insert)
+    records += kf8_fragment_index(frags)
 
     # NCX with all the tags kindlegen and calibre write: offset and length in
     # flow 0, label, depth, kindle:pos target, parent, first and last child.
