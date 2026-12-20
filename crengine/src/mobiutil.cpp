@@ -132,12 +132,14 @@ size_t trimTrailingEntries( const char * data, size_t size, u32 extraFlags ) {
                     break;
             }
         } else {
-            // Trailing entry, ending with its size
-            if ( !(n & 0x80) ) {
-                u32 n2 = end >= 2 ? d[end-2] : 0;
-                n = (n & 0x7F) | ((n2 & 0x7F) << 16);
-            } else {
-                n &= 0x7F;
+            // Trailing entry, ending with its size, written backwards: 7 bits
+            // per byte from the last one, up to the one with its top bit set
+            n = 0;
+            for ( u32 shift = 0, i = end; i > 0 && shift < 28; shift += 7 ) {
+                uint8_t b = d[--i];
+                n |= (u32)(b & 0x7F) << shift;
+                if ( b & 0x80 )
+                    break;
             }
             if ( n > 0 && end >= n ) {
                 //CRLog::trace("block %d: removing %d bytes of extra data type %d", index, n, flag);
