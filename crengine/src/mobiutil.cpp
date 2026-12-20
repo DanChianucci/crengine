@@ -4,8 +4,8 @@
 
    mobiutil.cpp: helpers for the Mobipocket importer
 
-   Text record decompression (PalmDOC), trailing entries,
-   and INDX index parsing, moved out of pdbfmt.cpp.
+   Text record decompression (PalmDOC, HUFF/CDIC), trailing entries,
+   and INDX index parsing.
 
    This file is distributed under the GNU GPL license.
 
@@ -19,6 +19,28 @@
 namespace mobi {
 
 namespace {
+
+// HUFF/CDIC phrases can be stored compressed, in terms of other phrases:
+// how deep that may go before we give up on the file.
+const int MAX_PHRASE_NESTING = 32;
+// Limits on what bad data can make us decode: the most a text record or a
+// phrase may expand to (in real books: 4096 bytes and a few hundred), and
+// all the expanded phrases together (a few tens of KB).
+const size_t MAX_EXPANSION = 64 * 1024;
+const size_t MAX_EXPANDED_PHRASES = 16 * 1024 * 1024;
+
+// The 32 bits of data starting at bit position bit (most significant bit
+// first), with zeros past its end.
+inline u32 bitsAt( const std::string & data, size_t bit ) {
+    size_t byte = bit / 8;
+    uint64_t window = 0;
+    for ( size_t i = 0; i < 5; i++ ) {
+        window <<= 8;
+        if ( byte + i < data.size() )
+            window |= (uint8_t)data[byte + i];
+    }
+    return (u32)(window >> (8 - bit % 8));
+}
 
 bool hasTagx( const std::string & hdr, u32 off ) {
     return (uint64_t)off + 12 <= (uint64_t)hdr.size() && startsWith(hdr, off, "TAGX");
@@ -162,6 +184,129 @@ void palmdocUnpack( const char * src, size_t size, std::string & out ) {
             }
         }
     }
+}
+
+// HUFF/CDIC: text is a stream of Huffman codes (most significant bit first),
+// each standing for a phrase of the dictionary held by the CDIC records.
+// The HUFF record holds two tables. The first one is indexed by the top 8
+// bits of a code: it gives its length if those bits are enough to tell,
+// else a length to start looking from in the second one, which has the
+// lowest code of each length. Codes of a given length are numbered down
+// from a "limit" value: phrase number = limit - code.
+// (Values in the tables are given for codes of their length: we keep them
+// left-aligned on 32 bits, as we compare them with 32 bits of input.)
+
+HuffCdic::HuffCdic() : m_expandedSize(0) {
+    memset(m_prefixes, 0, sizeof(m_prefixes));
+    memset(m_lowest, 0, sizeof(m_lowest));
+    memset(m_limit, 0, sizeof(m_limit));
+}
+
+static uint64_t leftAlignedLimit( u32 value, u32 length ) {
+    return (((uint64_t)value + 1) << (32 - length)) - 1;
+}
+
+bool HuffCdic::load( const std::string & huff, const std::vector<std::string> & cdics ) {
+    // HUFF: magic, header length (24), offsets of the two tables
+    if ( !startsWith(huff, 0, "HUFF") || be32(huff, 4) != 24 )
+        return false;
+    size_t byPrefix = be32(huff, 8);
+    size_t byLength = be32(huff, 12);
+    if ( byPrefix + 256 * 4 > huff.size() || byLength + 32 * 8 > huff.size() )
+        return false;
+    for ( int prefix = 0; prefix < 256; prefix++ ) {
+        u32 v = be32(huff, byPrefix + 4 * prefix);
+        Prefix & p = m_prefixes[prefix];
+        p.length = v & 0x1F;
+        p.known = (v & 0x80) != 0;
+        if ( p.length == 0 || (p.length <= 8 && !p.known) )
+            return false;
+        p.limit = leftAlignedLimit(v >> 8, p.length);
+    }
+    for ( u32 length = 1; length <= 32; length++ ) {
+        size_t at = byLength + 8 * (length - 1);
+        m_lowest[length] = (uint64_t)be32(huff, at) << (32 - length);
+        m_limit[length] = leftAlignedLimit(be32(huff, at + 4), length);
+    }
+    // CDIC records: magic, header length (16), total number of phrases, and
+    // log2 of the number of phrases per record. Then a table of 16-bit offsets
+    // (from the end of the header) to each phrase: a 16-bit word, whose top
+    // bit is set if the phrase is stored as is, and whose other bits give the
+    // length of what follows.
+    m_phrases.clear();
+    m_expandedSize = 0;
+    for ( const std::string & cdic : cdics ) {
+        if ( !startsWith(cdic, 0, "CDIC") || be32(cdic, 4) != 16 )
+            return false;
+        size_t total = be32(cdic, 8);
+        u32 perRecordLog2 = be32(cdic, 12);
+        if ( perRecordLog2 > 16 || total < m_phrases.size() )
+            return false;
+        size_t count = std::min((size_t)1 << perRecordLog2, total - m_phrases.size());
+        if ( 16 + 2 * count > cdic.size() )
+            return false;
+        for ( size_t k = 0; k < count; k++ ) {
+            size_t at = 16 + be16(cdic, 16 + 2 * k);
+            u32 word = be16(cdic, at);
+            size_t length = word & 0x7FFF;
+            if ( at + 2 + length > cdic.size() )
+                return false;
+            Phrase phrase;
+            phrase.bytes = cdic.substr(at + 2, length);
+            phrase.expanded = (word & 0x8000) != 0;
+            phrase.expanding = false;
+            m_phrases.push_back(phrase);
+        }
+    }
+    return !m_phrases.empty();
+}
+
+bool HuffCdic::unpack( const char * src, size_t size, std::string & out ) {
+    return decode(std::string(src, size), out, 0);
+}
+
+bool HuffCdic::decode( const std::string & data, std::string & out, int nesting ) {
+    if ( nesting > MAX_PHRASE_NESTING )
+        return false;
+    const size_t end = data.size() * 8;
+    const size_t start = out.size();
+    size_t bit = 0;
+    while ( bit < end ) {
+        u32 code = bitsAt(data, bit);
+        const Prefix & p = m_prefixes[code >> 24];
+        u32 length = p.length;
+        uint64_t limit = p.limit;
+        if ( !p.known ) {
+            while ( length < 32 && code < m_lowest[length] )
+                length++;
+            limit = m_limit[length];
+        }
+        if ( bit + length > end )
+            break; // what is left is padding
+        bit += length;
+        uint64_t number = (limit - code) >> (32 - length);
+        if ( number >= m_phrases.size() )
+            return false;
+        Phrase & phrase = m_phrases[number];
+        if ( !phrase.expanded ) {
+            if ( phrase.expanding )
+                return false; // made of itself
+            phrase.expanding = true;
+            std::string expansion;
+            if ( !decode(phrase.bytes, expansion, nesting + 1) )
+                return false;
+            m_expandedSize += expansion.size();
+            if ( m_expandedSize > MAX_EXPANDED_PHRASES )
+                return false;
+            phrase.bytes.swap(expansion);
+            phrase.expanded = true;
+            phrase.expanding = false;
+        }
+        out += phrase.bytes;
+        if ( out.size() - start > MAX_EXPANSION )
+            return false;
+    }
+    return true;
 }
 
 bool readIndex( const RecordReader & readRecord, u32 idx,

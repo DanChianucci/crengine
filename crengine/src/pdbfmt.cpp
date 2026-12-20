@@ -4,6 +4,7 @@
 #include "../include/mobiutil.h"
 #include "../include/crtxtenc.h"
 #include <ctype.h>
+#include <memory>
 
 // uncomment following line to save PDB content streams to /tmp
 //#define DUMP_PDB_CONTENTS
@@ -607,7 +608,7 @@ struct MobiPreamble : public PalmDocPreamble
             cnv.rev(&drmSize); //    172	4	DRM Size	Number of bytes in DRM info.
             cnv.rev(&drmFlags); //    176	4	DRM Flags	Some flags concerning the DRM info.
         }
-        if ( compression!=1 && compression!=2 )
+        if ( compression!=1 && compression!=2 && compression!=17480 )
             return false;
         if ( mobiType!=2 && mobiType!=3 && mobiType!=517 && mobiType!=518
                  && mobiType!=257 && mobiType!=258 && mobiType!=259 )
@@ -835,6 +836,7 @@ private:
     lUInt16 _mobiExtraDataFlags;
     int _mobiNcxIdx;      // PDB record number of the TOC (INDX/NCX) header, -1 if none
     lUInt32 _mobiEncoding; // MOBI text encoding (65001 = UTF-8, 1252 = cp1252)
+    std::unique_ptr<mobi::HuffCdic> _huffCdic; // HUFF/CDIC decoder, for MOBI files using it
     CRPropRef m_doc_props;
 
     // c.f., lvtinydom.cpp's legacy ldomUnpack
@@ -901,15 +903,13 @@ private:
             dst.add(dstbuf, dstsize);
             free(dstbuf);
         } else if ( _compression==17480 ) {
-            // zlib
-            // TODO: shouldn't it be HUFFMAN unpacker?
-            /// unpack data from src to dst
-            lUInt8 * dstbuf;
-            lUInt32 dstsize;
-            if ( !zlibUnpack( src.get(), src.size(), dstbuf, dstsize ) )
+            // HUFF/CDIC
+            if ( !_huffCdic )
                 return false;
-            dst.add(dstbuf, dstsize);
-            free(dstbuf);
+            std::string out;
+            if ( !_huffCdic->unpack((const char *)src.get(), src.length(), out) )
+                return false;
+            dst.add((const lUInt8 *)out.data(), (int)out.size());
         }
         return true;
     }
@@ -1218,6 +1218,23 @@ public:
             _textSize = preamble.textLength;
             _recordCount = preamble.firstNonBookIndex - 1;
             _mobiEncoding = preamble.encoding;
+            if ( _compression==17480 ) {
+                // HUFF/CDIC: load the HUFF record and the CDIC records that follow it
+                std::vector<std::string> recs;
+                for ( lUInt32 k = 0; k < preamble.huffmanRecordCount; k++ ) {
+                    lUInt32 index = preamble.huffmanRecordOffset + k;
+                    LVArray<lUInt8> buf;
+                    if ( index >= (lUInt32)_records.length() || !readRecordNoUnpack((int)index, &buf) )
+                        return false;
+                    recs.push_back(std::string((const char *)buf.get(), buf.length()));
+                }
+                if ( recs.empty() )
+                    return false;
+                std::vector<std::string> cdics(recs.begin() + 1, recs.end());
+                _huffCdic.reset(new mobi::HuffCdic());
+                if ( !_huffCdic->load(recs[0], cdics) )
+                    return false;
+            }
             // TOC (INDX/NCX) header record number, at offset 244 of record 0.
             // The MOBI header starts at offset 16 and is hederLength bytes
             // long; ncxidx sits at 244..248, so the header must be at least

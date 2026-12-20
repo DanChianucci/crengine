@@ -5,6 +5,7 @@ Every file is written from scratch here (no third-party content), and each
 one exercises a specific case of the Mobipocket importer:
 
   mobi-control.mobi           MOBI 6 with none of the cases below (a control)
+  mobi-huffcdic.mobi          MOBI 6, HUFF/CDIC compressed text
 
 Usage: make_mobi_samples.py [outdir] (default: next to this script)
 """
@@ -93,6 +94,60 @@ def eof():
     return b'\xe9\x8e\r\n'
 
 
+# ---------------------------------------------------------------- HUFF/CDIC
+
+class HuffCdic:
+    """A HUFF/CDIC dictionary with fixed 8-bit codes.
+
+    Codes 0x00-0x7F stand for the ASCII byte itself; codes 0x80-0xFF stand
+    for whole phrases. Code c maps to dictionary entry 255 - c (the decoder
+    computes (maxcode - code) >> (32 - codelen), with maxcode = 0xFF...).
+    """
+
+    def __init__(self, phrases):
+        assert len(phrases) <= 128
+        self.phrases = list(phrases) + [b''] * (128 - len(phrases))
+        # longest first, for greedy matching
+        self.order = sorted((p for p in phrases if p), key=len, reverse=True)
+        self.code = {p: 0x80 + i for i, p in enumerate(self.phrases) if p}
+
+    def entry(self, code):
+        if code < 0x80:
+            return bytes([code])
+        return self.phrases[code - 0x80] or b'?'
+
+    def huff_record(self):
+        table1 = b''.join(struct.pack('>I', (255 << 8) | 0x80 | 8) for _ in range(256))
+        table2 = b'\0' * (64 * 4)
+        hdr = b'HUFF' + struct.pack('>IIIII', 0x18, 24, 24 + 1024, 0, 0)
+        return hdr + table1 + table2
+
+    def cdic_record(self):
+        entries = [self.entry(255 - i) for i in range(256)]
+        offsets = bytearray()
+        blob = bytearray()
+        base = 2 * 256
+        for e in entries:
+            offsets += struct.pack('>H', base + len(blob))
+            blob += struct.pack('>H', 0x8000 | len(e)) + e  # 0x8000: literal entry
+        return b'CDIC' + struct.pack('>III', 0x10, 256, 8) + bytes(offsets) + bytes(blob)
+
+    def compress(self, chunk):
+        out = bytearray()
+        i = 0
+        while i < len(chunk):
+            for p in self.order:
+                if chunk.startswith(p, i):
+                    out.append(self.code[p])
+                    i += len(p)
+                    break
+            else:
+                assert chunk[i] < 0x80, 'HUFF sample text must be ASCII'
+                out.append(chunk[i])
+                i += 1
+        return bytes(out)
+
+
 # ---------------------------------------------------------------- INDX (NCX)
 
 def vwi(n):
@@ -174,19 +229,30 @@ def mobi6_html(title, intro, repeat=6):
     return ''.join(parts).encode(), offsets
 
 
-def build_mobi6(title, intro, *, ncx_builder=None):
+def build_mobi6(title, intro, *, compression=2, huff=None, ncx_builder=None):
     text, offsets = mobi6_html(title, intro)
     chunks = split_text(text)
-    records = [None] + [palmdoc_literal(c) for c in chunks]
+    text_recs = []
+    for c in chunks:
+        if compression == 17480:
+            data = huff.compress(c)
+        else:
+            data = palmdoc_literal(c)
+        text_recs.append(data)
+    records = [None] + text_recs
     first_non_book = len(records)
+    huff_info = (0, 0)
+    if huff is not None:
+        huff_info = (len(records), 2)
+        records += [huff.huff_record(), huff.cdic_record()]
     ncx = NONE
     if ncx_builder is not None:
         ncx = len(records)
         records += ncx_builder(offsets)
     records.append(eof())
-    records[0] = record0(title=title, version=6, compression=2,
+    records[0] = record0(title=title, version=6, compression=compression,
                          text_length=len(text), text_records=len(chunks),
-                         first_non_book=first_non_book, ncx=ncx)
+                         first_non_book=first_non_book, ncx=ncx, huff=huff_info)
     return pdb(title.replace(' ', '_'), records)
 
 
@@ -223,6 +289,17 @@ def main():
         'A plain MOBI 6 file: PalmDOC text, no trailing entries, a plain NCX index. '
         'It should look the same with the old and the new code.',
         ncx_builder=default_ncx)
+
+    phrases = [w.encode() for w in (
+        ' the ', ' and ', '</p><p>', '<p>', '</p>', ' of ', ' he ', ' was ', ' his ',
+        ' to ', ' in ', ' a ', 'ing ', 'ed ', ' it', 'The ', ' had ', ' with ',
+        ' lamp ', ' sea ', ' ship', ' storm', ' keeper ', 'Chapter ', '<h2>', '</h2>',
+        '<mbp:pagebreak/>', 'er ', 'th', 'he', 'in', 'an', 'on', 'es', 'ou')]
+    files['mobi-huffcdic.mobi'] = build_mobi6(
+        'HUFF CDIC Sample',
+        'This MOBI 6 file uses HUFF/CDIC compression (type 17480), as some '
+        'Amazon-made files do. If you can read this, it was decompressed.',
+        compression=17480, huff=HuffCdic(phrases), ncx_builder=default_ncx)
 
     for name, data in files.items():
         with open(os.path.join(outdir, name), 'wb') as f:

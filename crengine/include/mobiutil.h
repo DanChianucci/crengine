@@ -47,6 +47,36 @@ size_t trimTrailingEntries( const char * data, size_t size, u32 extraFlags );
 /// PalmDOC (LZ77 flavor) decompression of a text record, appended to out.
 void palmdocUnpack( const char * src, size_t size, std::string & out );
 
+/// HUFF/CDIC decompression (as produced by kindlegen -c2).
+class HuffCdic {
+public:
+    HuffCdic();
+    /// huff: the HUFF record, cdics: the CDIC records that follow it.
+    bool load( const std::string & huff, const std::vector<std::string> & cdics );
+    /// Decompresses a text record, appended to out.
+    bool unpack( const char * src, size_t size, std::string & out );
+private:
+    bool decode( const std::string & data, std::string & out, int nesting );
+    // First table: by the top 8 bits of a code
+    struct Prefix {
+        u32 length;     // the code's length if known, else where to start looking
+        bool known;
+        uint64_t limit; // see m_limit
+    };
+    Prefix m_prefixes[256];
+    // Second table, by code length (left-aligned on 32 bits): the lowest code,
+    // and the limit codes are numbered down from (phrase = limit - code)
+    uint64_t m_lowest[33];
+    uint64_t m_limit[33];
+    struct Phrase {
+        std::string bytes;
+        bool expanded;  // false while still compressed
+        bool expanding; // to catch phrases made of themselves
+    };
+    std::vector<Phrase> m_phrases;
+    size_t m_expandedSize; // all expanded phrases, so far
+};
+
 /// An entry of an INDX index: the values of its tags.
 struct IndexEntry {
     std::map< u32, std::vector<u32> > tags;

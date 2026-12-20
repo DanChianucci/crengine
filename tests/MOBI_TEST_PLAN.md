@@ -29,3 +29,12 @@ To open one in the KOReader emulator, from a KOReader checkout:
 |------|--------|-----------------|
 | 1.1 | Open `mobi-control.mobi` | Title page, then three chapters about a lighthouse keeper; the book ends with "THE END" |
 | 1.2 | Open the table of contents | Three chapters, each going to its heading |
+
+## 2. HUFF/CDIC compression
+
+The text is compressed with HUFF/CDIC (type 17480), as made by `kindlegen -c2`.
+
+| Step | Action | Expected result |
+|------|--------|-----------------|
+| 2.1 | Open `mobi-huffcdic.mobi` | The title page reads "If you can read this, it was decompressed.", followed by three chapters (not just the database name) |
+| 2.2 | Open the table of contents | Three chapters (not a single junk entry) |
