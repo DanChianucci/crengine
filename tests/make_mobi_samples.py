@@ -41,7 +41,8 @@ def pdb(name, records):
 
 def record0(*, title, version, compression, text_length, text_records,
             first_non_book, extra_flags=0, ncx=NONE, huff=(0, 0),
-            fdst=None, first_resource=NONE, frag=NONE, skel=NONE, exth_extra=()):
+            fdst=None, fdst_count=0, first_resource=NONE, frag=NONE, skel=NONE,
+            exth_extra=()):
     header_length = 0x108  # MOBI header length (KF8 style, also fine for MOBI 6)
     r = bytearray(16 + header_length)
     # PalmDOC header
@@ -61,13 +62,14 @@ def record0(*, title, version, compression, text_length, text_records,
     r[0x84:0xA4] = b'\0' * 32
     struct.pack_into('>IIII', r, 0xA4, NONE, NONE, 0, 0)  # no DRM
     if fdst is not None:
-        struct.pack_into('>II', r, 0xC0, fdst, 2)
+        struct.pack_into('>II', r, 0xC0, fdst, fdst_count)
     else:
         struct.pack_into('>HH', r, 0xC0, 1, text_records)
     struct.pack_into('>II', r, 0xC8, NONE, 1)      # FCIS
     struct.pack_into('>II', r, 0xD0, NONE, 1)      # FLIS
     struct.pack_into('>H', r, 0xF2, extra_flags)
     struct.pack_into('>III', r, 0xF4, ncx, frag, skel)  # NCX, fragments, skeletons
+    struct.pack_into('>II', r, 0x100, NONE, NONE)  # no DATP, no guide index
     # EXTH: author (100), title (503)
     exth_recs = [(100, b'KOReader test suite'), (503, title.encode())] + list(exth_extra)
     body = b''.join(struct.pack('>II', t, 8 + len(v)) + v for t, v in exth_recs)
@@ -122,10 +124,15 @@ class HuffCdic:
         return self.phrases[code - 0x80] or b'?'
 
     def huff_record(self):
-        table1 = b''.join(struct.pack('>I', (255 << 8) | 0x80 | 8) for _ in range(256))
-        table2 = b'\0' * (64 * 4)
-        hdr = b'HUFF' + struct.pack('>IIIII', 0x18, 24, 24 + 1024, 0, 0)
-        return hdr + table1 + table2
+        entries1 = [(255 << 8) | 0x80 | 8] * 256
+        entries2 = [0] * 64
+        # Big-endian tables, then the same tables little-endian, as kindlegen
+        # writes them (readers such as libmobi expect the whole record).
+        be = struct.pack('>256I', *entries1) + struct.pack('>64I', *entries2)
+        le = struct.pack('<256I', *entries1) + struct.pack('<64I', *entries2)
+        hdr = b'HUFF' + struct.pack('>IIIII', 0x18, 24, 24 + 1024,
+                                    24 + len(be), 24 + len(be) + 1024)
+        return hdr + be + le
 
     def cdic_record(self):
         entries = [self.entry(255 - i) for i in range(256)]
@@ -254,10 +261,12 @@ def build_mobi6(title, intro, *, compression=2, huff=None, ncx_builder=None):
     if ncx_builder is not None:
         ncx = len(records)
         records += ncx_builder(offsets)
+    first_resource = len(records)  # where resources would start: there are none
     records.append(eof())
     records[0] = record0(title=title, version=6, compression=compression,
                          text_length=len(text), text_records=len(chunks),
-                         first_non_book=first_non_book, ncx=ncx, huff=huff_info)
+                         first_non_book=first_non_book, ncx=ncx, huff=huff_info,
+                         first_resource=first_resource)
     return pdb(title.replace(' ', '_'), records)
 
 
@@ -284,6 +293,8 @@ def _cncx_len(n):
 
 
 def build_kf8(title):
+    """KF8 whose header text length only covers flow 0 (the XHTML): readers
+    must take the flow boundaries from the FDST record, not from the header."""
     css = (b'body { font-family: serif; }\n'
            b'h1 { text-align: center; font-size: 2.2em; color: #b00000; '
            b'border-bottom: 4px double #b00000; padding-bottom: 0.3em; }\n'
@@ -291,32 +302,70 @@ def build_kf8(title):
            b'p { text-indent: 0; margin: 0.8em 2em; text-align: justify; }\n'
            b'p.note { border: 2px solid #0050a0; background: #e8f0ff; padding: 0.5em; '
            b'font-family: sans-serif; text-align: center; }\n')
-    body = [f'<h1>{title}</h1>',
+    body = [f'<h1 aid="1">{title}</h1>',
             '<p class="note">If this box is blue with a border, the heading above is '
             'red, centered and underlined, and the chapter titles are blue small '
             'caps, the stylesheet (KF8 flow 1) was found.</p>']
     for heading, para in CHAPTERS:
         body.append(f'<h2>{heading}</h2>')
         body += [f'<p>{para}</p>'] * 4
-    xhtml = ('<?xml version="1.0" encoding="utf-8"?>\n'
-             '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
-             f'<title>{title}</title>'
-             '<link href="kindle:flow:0001?mime=text/css" rel="stylesheet" type="text/css"/>'
-             '</head><body>' + ''.join(body) + '</body></html>').encode()
-    raw = xhtml + css
+    sk = ('<?xml version="1.0" encoding="utf-8"?>\n'
+          '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+          f'<title>{title}</title>'
+          '<link href="kindle:flow:0001?mime=text/css" rel="stylesheet" type="text/css"/>'
+          '</head><body aid="0"></body></html>').encode()
+    frag = ''.join(body).encode()
+    insert = sk.index(b'<body aid="0">') + len(b'<body aid="0">')
+    flow0 = sk + frag
+    raw = flow0 + css
     chunks = split_text(raw)
     records = [None] + [palmdoc_literal(c) for c in chunks]
     first_non_book = len(records)
+    skel_idx = len(records)
+    records += kf8_skeleton_index([(0, len(sk))])
+    frag_idx = len(records)
+    records += kf8_fragment_index([(insert, 0, len(frag))])
+    first_resource = len(records)  # where resources would start: there are none
     fdst_idx = len(records)
-    records.append(b'FDST' + struct.pack('>II', 12, 2)
-                   + struct.pack('>II', 0, len(xhtml))
-                   + struct.pack('>II', len(xhtml), len(raw)))
+    bounds = [(0, len(flow0)), (len(flow0), len(raw))]
+    records.append(fdst_record(bounds))
     records.append(eof())
-    # As some Amazon-made files do: the text length only covers flow 0.
     records[0] = record0(title=title, version=8, compression=2,
-                         text_length=len(xhtml), text_records=len(chunks),
-                         first_non_book=first_non_book, fdst=fdst_idx)
+                         text_length=len(flow0), text_records=len(chunks),
+                         first_non_book=first_non_book, fdst=fdst_idx,
+                         fdst_count=len(bounds), first_resource=first_resource,
+                         frag=frag_idx, skel=skel_idx)
     return pdb(title.replace(' ', '_'), records)
+
+
+def kf8_skeleton_index(skels):
+    """Skeleton INDX and its (empty) CNCX. KF8 stores each XHTML file as a
+    skeleton (the file with its <body> emptied) followed in flow 0 by the
+    fragments to insert back into it. skels: (start, length) in flow 0."""
+    entries = [(b'SKEL%010d' % k, 0x03, vwi(1) + vwi(s) + vwi(l))
+               for k, (s, l) in enumerate(skels)]
+    return (indx_records(entries, [(1, 1, 0x01, 0), (6, 2, 0x02, 0), (0, 0, 0, 1)])
+            + [b'\0' * 4])
+
+
+def kf8_fragment_index(frags, bad_insert=False):
+    """Fragment INDX and its CNCX. frags: (insert position in flow 0, file
+    number, length), the label of each entry being its insert position."""
+    pool, offs = cncx_pool(["P-//*[@aid='0']"])
+    entries = []
+    pos = 0
+    for seq, (insert, filenum, length) in enumerate(frags):
+        entries.append((b'%010d' % insert, 0x0F,
+                        vwi(offs[0]) + vwi(filenum) + vwi(seq) + vwi(0 if bad_insert else pos)
+                        + vwi(length)))
+        pos += length
+    return indx_records(entries, [(2, 1, 0x01, 0), (3, 1, 0x02, 0), (4, 1, 0x04, 0),
+                                  (6, 2, 0x08, 0), (0, 0, 0, 1)]) + [pool]
+
+
+def fdst_record(bounds):
+    return (b'FDST' + struct.pack('>II', 12, len(bounds))
+            + b''.join(struct.pack('>II', a, b) for a, b in bounds))
 
 
 def png(width, height, gray):
@@ -387,7 +436,7 @@ def build_kf8_structure(title, bad_insert=False):
              '<p><img src="kindle:flow:0002?mime=image/svg+xml" alt="circle"/></p>').encode()
 
     flow0 = bytearray()
-    skels, frags = [], []
+    skels, frags, frag_starts = [], [], []
     for n, frag in enumerate((frag1, frag2)):
         sk = skeleton(n + 1)
         start = len(flow0)
@@ -396,56 +445,51 @@ def build_kf8_structure(title, bad_insert=False):
             insert -= 3  # inside the <body aid="0"> tag
         skels.append((start, len(sk)))
         frags.append((insert, n, len(frag)))
+        frag_starts.append(start + len(sk))
         flow0 += sk + frag
     flow0 = bytes(flow0)
     raw = flow0 + css + svg
 
     chunks = split_text(raw)
+    # Records in kindlegen's order: text, indices, resources, FDST, EOF.
     records = [None] + [palmdoc_literal(c) for c in chunks]
     first_non_book = len(records)
-    first_resource = len(records)
-    records.append(image)
 
     skel_idx = len(records)
-    entries = [(b'SKEL%010d' % k, 0x03, vwi(1) + vwi(s) + vwi(l))
-               for k, (s, l) in enumerate(skels)]
-    records += indx_records(entries, [(1, 1, 0x01, 0), (6, 2, 0x02, 0), (0, 0, 0, 1)])
-    records.append(b'\0' * 4)  # empty CNCX
-
+    records += kf8_skeleton_index(skels)
     frag_idx = len(records)
-    pool, offs = cncx_pool(["P-//*[@aid='0']"])
-    entries = []
-    pos = 0
-    for seq, (insert, filenum, length) in enumerate(frags):
-        entries.append((b'%010d' % insert, 0x0F,
-                        vwi(offs[0]) + vwi(filenum) + vwi(seq) + vwi(0 if bad_insert else pos)
-                        + vwi(length)))
-        pos += length
-    records += indx_records(entries, [(2, 1, 0x01, 0), (3, 1, 0x02, 0), (4, 1, 0x04, 0),
-                                      (6, 2, 0x08, 0), (0, 0, 0, 1)])
-    records.append(pool)
+    records += kf8_fragment_index(frags, bad_insert)
 
+    # NCX with all the tags kindlegen and calibre write: offset and length in
+    # flow 0, label, depth, kindle:pos target, parent, first and last child.
     ncx_idx = len(records)
     pool, offs = cncx_pool(["Chapter One", "Chapter Two", "The Link Target"])
-    tagx = [(3, 1, 0x01, 0), (6, 2, 0x02, 0), (21, 1, 0x04, 0), (0, 0, 0, 1)]
+    tagx = [(1, 1, 0x01, 0), (2, 1, 0x02, 0), (3, 1, 0x04, 0), (4, 1, 0x08, 0),
+            (6, 2, 0x10, 0), (21, 1, 0x20, 0), (22, 1, 0x40, 0), (23, 1, 0x80, 0),
+            (0, 0, 0, 1)]
+    f1, f2 = frag_starts
     entries = [
-        (b'0', 0x03, vwi(offs[0]) + vwi(0) + vwi(0)),
-        (b'1', 0x03, vwi(offs[1]) + vwi(1) + vwi(0)),
-        (b'2', 0x07, vwi(offs[2]) + vwi(1) + vwi(target_off) + vwi(1)),  # child of entry 1
+        (b'0', 0x1F, vwi(f1) + vwi(len(frag1)) + vwi(offs[0]) + vwi(0) + vwi(0) + vwi(0)),
+        (b'1', 0xDF, vwi(f2) + vwi(len(frag2)) + vwi(offs[1]) + vwi(0) + vwi(1) + vwi(0)
+                     + vwi(2) + vwi(2)),  # first and last child: entry 2
+        (b'2', 0x3F, vwi(f2 + target_off) + vwi(len(frag2) - target_off) + vwi(offs[2])
+                     + vwi(1) + vwi(1) + vwi(target_off) + vwi(1)),  # parent: entry 1
     ]
     records += indx_records(entries, tagx)
     records.append(pool)
 
+    first_resource = len(records)
+    records.append(image)
+
     fdst_idx = len(records)
     bounds = [(0, len(flow0)), (len(flow0), len(flow0) + len(css)), (len(flow0) + len(css), len(raw))]
-    records.append(b'FDST' + struct.pack('>II', 12, len(bounds))
-                   + b''.join(struct.pack('>II', a, b) for a, b in bounds))
+    records.append(fdst_record(bounds))
     records.append(eof())
     records[0] = record0(title=title, version=8, compression=2,
                          text_length=len(raw), text_records=len(chunks),
                          first_non_book=first_non_book, fdst=fdst_idx,
-                         first_resource=first_resource, ncx=ncx_idx,
-                         frag=frag_idx, skel=skel_idx,
+                         fdst_count=len(bounds), first_resource=first_resource,
+                         ncx=ncx_idx, frag=frag_idx, skel=skel_idx,
                          exth_extra=[(201, struct.pack('>I', 0))])  # cover: resource 0
     return pdb(title.replace(' ', '_'), records)
 

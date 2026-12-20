@@ -16,6 +16,23 @@ It writes them next to itself, and requires only a Python 3 standard library
 install. They are small books written from scratch (no third-party text), each
 built to exercise one specific case; the control book has none of them.
 
+So that they don't only test the importers against the generator's own
+reading of the format, every book is also checked with three independent
+readers: calibre (`ebook-convert`), KindleUnpack and libmobi (`mobitool -e`).
+All three must open them without errors or warnings, and agree word for word
+on their text and on their table of contents:
+
+```sh
+python3 tests/check_mobi_samples.py
+```
+
+(KindleUnpack and libmobi don't re-anchor the fragments of
+`kf8-insertpos.azw3`, so for that book only calibre is checked, against the
+contents of `kf8-structure.azw3`.) To check crengine's reading as well, give
+`--compare` a folder with its text and table of contents for each book, as
+`<book>.txt` (the words of the body, separated by spaces) and `<book>.toc`
+(one `depth<TAB>title` line per entry).
+
 To open one in the KOReader emulator, from a KOReader checkout:
 
 ```sh
