@@ -54,10 +54,19 @@ struct TagxTag {
 
 // Reads the tags of an index entry, whose control bytes are at d[start] and
 // tag values follow them, up to end. Returns where the values stopped.
+// The control bytes say which tags are present, and how many values each
+// has. For a tag with all the bits of a multi-bit mask set, the size in
+// bytes of its values is given instead, before the values of all the tags.
 size_t readTagMap( const std::string & d, const std::vector<TagxTag> & tagxTags, u32 controlByteCount,
                  size_t start, size_t end, IndexEntry & entry ) {
     const uint8_t * data = (const uint8_t *)d.data();
     size_t pos = start + controlByteCount;
+    struct Present {
+        uint8_t tag;
+        bool inBytes; // count is a size in bytes, not a number of values
+        u32 count;
+    };
+    std::vector<Present> present;
     u32 cbIndex = 0;
     for ( const TagxTag & tg : tagxTags ) {
         if ( cbIndex >= controlByteCount )
@@ -69,22 +78,29 @@ size_t readTagMap( const std::string & d, const std::vector<TagxTag> & tagxTags,
         u32 bits = data[start + cbIndex] & tg.bitmask;
         if ( bits == 0 )
             continue; // tag absent
-        std::vector<u32> & values = entry.tags[tg.tag];
-        u32 v;
+        Present p = { tg.tag, false, 0 };
         if ( bits == tg.bitmask && (tg.bitmask & (tg.bitmask - 1)) != 0 ) {
-            // All the bits of a multi-bit mask: the values' size in bytes comes first
-            u32 bytes;
-            if ( !readVwi(data, end, pos, bytes) )
-                break;
-            size_t stop = std::min(end, pos + bytes);
-            while ( pos < stop && readVwi(data, stop, pos, v) )
-                values.push_back(v);
+            p.inBytes = true;
+            if ( !readVwi(data, end, pos, p.count) )
+                return pos;
         } else {
-            // Otherwise the bits give how many sets of values there are
+            // the bits give how many sets of values there are
             u32 sets = bits;
             for ( u32 m = tg.bitmask; !(m & 1); m >>= 1 )
                 sets >>= 1;
-            for ( u32 i = 0; i < sets * tg.numOfValues && readVwi(data, end, pos, v); i++ )
+            p.count = sets * tg.numOfValues;
+        }
+        present.push_back(p);
+    }
+    for ( const Present & p : present ) {
+        std::vector<u32> & values = entry.tags[p.tag];
+        u32 v;
+        if ( p.inBytes ) {
+            size_t stop = std::min(end, pos + p.count);
+            while ( pos < stop && readVwi(data, stop, pos, v) )
+                values.push_back(v);
+        } else {
+            for ( u32 i = 0; i < p.count && readVwi(data, end, pos, v); i++ )
                 values.push_back(v);
         }
     }

@@ -6,6 +6,7 @@ one exercises a specific case of the Mobipocket and KF8 importers:
 
   mobi-control.mobi           MOBI 6 with none of the cases below (a control)
   mobi-trailing-entry.mobi    MOBI 6, a 200-byte trailing entry per text record
+  mobi-indx-bytelength.mobi   MOBI 6, NCX index with a tag given as a byte length
   mobi-huffcdic.mobi          MOBI 6, HUFF/CDIC compressed text (variable length
                               codes, compressed dictionary entries, several
                               CDIC records)
@@ -424,6 +425,27 @@ def default_ncx(offsets):
     return indx_records(entries, tagx) + [bytes(cncx)]
 
 
+def bytelength_ncx(offsets):
+    """An NCX index where tag 6 has a 2-bit mask with both bits set: the size
+    in bytes of its values is given instead, before the values of all the tags."""
+    titles = [h for h, _ in CHAPTERS]
+    cncx = bytearray()
+    title_offs = []
+    for t in titles:
+        title_offs.append(len(cncx))
+        b = t.encode()
+        cncx += _cncx_len(len(b)) + b
+    tagx = [(1, 1, 0x01, 0), (2, 1, 0x02, 0), (3, 1, 0x04, 0), (4, 1, 0x08, 0),
+            (6, 2, 0x30, 0), (0, 0, 0, 1)]
+    entries = []
+    for k, off in enumerate(offsets):
+        tag6 = vwi(k) + vwi(0)
+        # [size of the tag 6 values] [tags 1 to 4] [tag 6 values]
+        vals = vwi(len(tag6)) + vwi(off) + vwi(100) + vwi(title_offs[k]) + vwi(0) + tag6
+        entries.append((b'%d' % k, 0x3F, vals))
+    return indx_records(entries, tagx) + [bytes(cncx)]
+
+
 def _cncx_len(n):
     # CNCX strings are prefixed with a forward VWI too
     return vwi(n)
@@ -654,6 +676,12 @@ def main():
         '(extra data flags 0x3). Real ones hold binary indexing data; here it is '
         'readable text so you can spot it if it leaks into the book.',
         extra=entry, extra_flags=0x3, ncx_builder=default_ncx)
+
+    files['mobi-indx-bytelength.mobi'] = build_mobi6(
+        'INDX Byte Length Sample',
+        'The table of contents index of this MOBI 6 file has a tag whose values '
+        'are given as a size in bytes. The TOC should list the three chapters.',
+        ncx_builder=bytelength_ncx)
 
     phrases = [w.encode() for w in (
         ' the ', ' and ', '<p>', '</p>', ' of ', ' he ', ' was ', ' his ',
