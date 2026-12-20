@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Generate small MOBI books for tests/MOBI_TEST_PLAN.md.
+"""Generate small MOBI and KF8 (AZW3) books for tests/MOBI_TEST_PLAN.md.
 
 Every file is written from scratch here (no third-party content), and each
-one exercises a specific case of the Mobipocket importer:
+one exercises a specific case of the Mobipocket and KF8 importers:
 
   mobi-control.mobi           MOBI 6 with none of the cases below (a control)
   mobi-huffcdic.mobi          MOBI 6, HUFF/CDIC compressed text
+  kf8-textlength.azw3         KF8, header text length covering flow 0 only
+  kf8-structure.azw3          KF8 with skeleton/fragment files, kindle:pos links,
+                              an embedded image (also the cover), CSS & SVG
+                              flows, and a nested NCX
+  kf8-insertpos.azw3          The same, with fragment insert positions inside a tag
 
 Usage: make_mobi_samples.py [outdir] (default: next to this script)
 """
@@ -278,6 +283,173 @@ def _cncx_len(n):
     return vwi(n)
 
 
+def build_kf8(title):
+    css = (b'body { font-family: serif; }\n'
+           b'h1 { text-align: center; font-size: 2.2em; color: #b00000; '
+           b'border-bottom: 4px double #b00000; padding-bottom: 0.3em; }\n'
+           b'h2 { text-align: center; font-variant: small-caps; color: #0050a0; }\n'
+           b'p { text-indent: 0; margin: 0.8em 2em; text-align: justify; }\n'
+           b'p.note { border: 2px solid #0050a0; background: #e8f0ff; padding: 0.5em; '
+           b'font-family: sans-serif; text-align: center; }\n')
+    body = [f'<h1>{title}</h1>',
+            '<p class="note">If this box is blue with a border, the heading above is '
+            'red, centered and underlined, and the chapter titles are blue small '
+            'caps, the stylesheet (KF8 flow 1) was found.</p>']
+    for heading, para in CHAPTERS:
+        body.append(f'<h2>{heading}</h2>')
+        body += [f'<p>{para}</p>'] * 4
+    xhtml = ('<?xml version="1.0" encoding="utf-8"?>\n'
+             '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+             f'<title>{title}</title>'
+             '<link href="kindle:flow:0001?mime=text/css" rel="stylesheet" type="text/css"/>'
+             '</head><body>' + ''.join(body) + '</body></html>').encode()
+    raw = xhtml + css
+    chunks = split_text(raw)
+    records = [None] + [palmdoc_literal(c) for c in chunks]
+    first_non_book = len(records)
+    fdst_idx = len(records)
+    records.append(b'FDST' + struct.pack('>II', 12, 2)
+                   + struct.pack('>II', 0, len(xhtml))
+                   + struct.pack('>II', len(xhtml), len(raw)))
+    records.append(eof())
+    # As some Amazon-made files do: the text length only covers flow 0.
+    records[0] = record0(title=title, version=8, compression=2,
+                         text_length=len(xhtml), text_records=len(chunks),
+                         first_non_book=first_non_book, fdst=fdst_idx)
+    return pdb(title.replace(' ', '_'), records)
+
+
+def png(width, height, gray):
+    """A tiny grayscale PNG: gray(x, y) gives each pixel's value."""
+    import zlib
+
+    def chunk(kind, data):
+        c = kind + data
+        return struct.pack('>I', len(data)) + c + struct.pack('>I', zlib.crc32(c) & 0xFFFFFFFF)
+    rows = b''.join(b'\0' + bytes(gray(x, y) for x in range(width)) for y in range(height))
+    return (b'\x89PNG\r\n\x1a\n'
+            + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 0, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+
+
+def base32(n, width):
+    """Kindle's base 32 (0-9, A-V), as used in kindle:pos links."""
+    digits = '0123456789ABCDEFGHIJKLMNOPQRSTUV'
+    out = ''
+    while n:
+        out = digits[n % 32] + out
+        n //= 32
+    return out.rjust(width, '0')
+
+
+def cncx_pool(strings):
+    """CNCX record for strings, and the offset of each."""
+    pool = bytearray()
+    offs = []
+    for t in strings:
+        offs.append(len(pool))
+        b = t.encode()
+        pool += _cncx_len(len(b)) + b
+    return bytes(pool), offs
+
+
+def build_kf8_structure(title, bad_insert=False):
+    """KF8 with the structure kindlegen produces: flow 0 is a list of skeletons,
+    each followed by the fragments to insert into it, and internal links are
+    kindle:pos:fid:XXXX:off:YYYYYYYYYY references into those fragments.
+    With bad_insert, the insert positions fall inside the <body> tag, as in some
+    badly formed files: readers re-anchor them after the tag carrying the
+    fragment's aid."""
+    css = (b'h2 { color: #0050a0; }\n'
+           b'p.target { border: 2px solid #b00000; padding: 0.3em; }\n')
+    svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60">'
+           b'<circle cx="30" cy="30" r="25" fill="none" stroke="black" stroke-width="4"/></svg>')
+    image = png(16, 16, lambda x, y: 0 if (x // 4 + y // 4) % 2 else 255)
+
+    def skeleton(n):
+        return ('<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+                f'<title>{title} {n}</title>'
+                '<link href="kindle:flow:0001?mime=text/css" rel="stylesheet" type="text/css"/>'
+                '</head><body aid="0"></body></html>').encode()
+
+    # Fragment 1's link targets fragment 2's <p class="target">, whose offset we
+    # only know once fragment 2 is written: fill it in afterwards.
+    frag2 = ('<h2 aid="3">Chapter Two: The Storm</h2>'
+             f'<p aid="4">{CHAPTERS[1][1]}</p>'
+             f'<p aid="5" class="target">LINK TARGET. {CHAPTERS[2][1]}</p>'
+             '<p aid="6"><a href="kindle:pos:fid:0000:off:0000000000">Back to chapter one</a></p>').encode()
+    target_off = frag2.index(b'<p aid="5"')
+    frag1 = ('<h2 aid="1">Chapter One: The Lighthouse</h2>'
+             f'<p aid="2">{CHAPTERS[0][1]}'
+             f'<a href="kindle:pos:fid:0001:off:{base32(target_off, 10)}">Go to the link target</a></p>'
+             '<p><img src="kindle:embed:0001?mime=image/png" alt="checkerboard"/></p>'
+             '<p><img src="kindle:flow:0002?mime=image/svg+xml" alt="circle"/></p>').encode()
+
+    flow0 = bytearray()
+    skels, frags = [], []
+    for n, frag in enumerate((frag1, frag2)):
+        sk = skeleton(n + 1)
+        start = len(flow0)
+        insert = start + sk.index(b'<body aid="0">') + len(b'<body aid="0">')
+        if bad_insert:
+            insert -= 3  # inside the <body aid="0"> tag
+        skels.append((start, len(sk)))
+        frags.append((insert, n, len(frag)))
+        flow0 += sk + frag
+    flow0 = bytes(flow0)
+    raw = flow0 + css + svg
+
+    chunks = split_text(raw)
+    records = [None] + [palmdoc_literal(c) for c in chunks]
+    first_non_book = len(records)
+    first_resource = len(records)
+    records.append(image)
+
+    skel_idx = len(records)
+    entries = [(b'SKEL%010d' % k, 0x03, vwi(1) + vwi(s) + vwi(l))
+               for k, (s, l) in enumerate(skels)]
+    records += indx_records(entries, [(1, 1, 0x01, 0), (6, 2, 0x02, 0), (0, 0, 0, 1)])
+    records.append(b'\0' * 4)  # empty CNCX
+
+    frag_idx = len(records)
+    pool, offs = cncx_pool(["P-//*[@aid='0']"])
+    entries = []
+    pos = 0
+    for seq, (insert, filenum, length) in enumerate(frags):
+        entries.append((b'%010d' % insert, 0x0F,
+                        vwi(offs[0]) + vwi(filenum) + vwi(seq) + vwi(0 if bad_insert else pos)
+                        + vwi(length)))
+        pos += length
+    records += indx_records(entries, [(2, 1, 0x01, 0), (3, 1, 0x02, 0), (4, 1, 0x04, 0),
+                                      (6, 2, 0x08, 0), (0, 0, 0, 1)])
+    records.append(pool)
+
+    ncx_idx = len(records)
+    pool, offs = cncx_pool(["Chapter One", "Chapter Two", "The Link Target"])
+    tagx = [(3, 1, 0x01, 0), (6, 2, 0x02, 0), (21, 1, 0x04, 0), (0, 0, 0, 1)]
+    entries = [
+        (b'0', 0x03, vwi(offs[0]) + vwi(0) + vwi(0)),
+        (b'1', 0x03, vwi(offs[1]) + vwi(1) + vwi(0)),
+        (b'2', 0x07, vwi(offs[2]) + vwi(1) + vwi(target_off) + vwi(1)),  # child of entry 1
+    ]
+    records += indx_records(entries, tagx)
+    records.append(pool)
+
+    fdst_idx = len(records)
+    bounds = [(0, len(flow0)), (len(flow0), len(flow0) + len(css)), (len(flow0) + len(css), len(raw))]
+    records.append(b'FDST' + struct.pack('>II', 12, len(bounds))
+                   + b''.join(struct.pack('>II', a, b) for a, b in bounds))
+    records.append(eof())
+    records[0] = record0(title=title, version=8, compression=2,
+                         text_length=len(raw), text_records=len(chunks),
+                         first_non_book=first_non_book, fdst=fdst_idx,
+                         first_resource=first_resource, ncx=ncx_idx,
+                         frag=frag_idx, skel=skel_idx,
+                         exth_extra=[(201, struct.pack('>I', 0))])  # cover: resource 0
+    return pdb(title.replace(' ', '_'), records)
+
+
 def main():
     outdir = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
     os.makedirs(outdir, exist_ok=True)
@@ -300,6 +472,12 @@ def main():
         'This MOBI 6 file uses HUFF/CDIC compression (type 17480), as some '
         'Amazon-made files do. If you can read this, it was decompressed.',
         compression=17480, huff=HuffCdic(phrases), ncx_builder=default_ncx)
+
+    files['kf8-textlength.azw3'] = build_kf8('KF8 Text Length Sample')
+
+    files['kf8-structure.azw3'] = build_kf8_structure('KF8 Structure Sample')
+
+    files['kf8-insertpos.azw3'] = build_kf8_structure('KF8 Insert Position Sample', bad_insert=True)
 
     for name, data in files.items():
         with open(os.path.join(outdir, name), 'wb') as f:

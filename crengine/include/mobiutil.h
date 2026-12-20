@@ -1,7 +1,7 @@
 #ifndef MOBIUTIL_H
 #define MOBIUTIL_H
 
-// Helpers for the Mobipocket importer (pdbfmt.cpp).
+// Helpers shared by the Mobipocket (pdbfmt.cpp) and KF8 (kf8fmt.cpp) importers.
 // Buffer based (std::string).
 
 #include <cstdint>
@@ -77,8 +77,9 @@ private:
     size_t m_expandedSize; // all expanded phrases, so far
 };
 
-/// An entry of an INDX index: the values of its tags.
+/// An entry of an INDX index: its label, and the values of its tags.
 struct IndexEntry {
+    std::string label;
     std::map< u32, std::vector<u32> > tags;
 
     /// Value i of tag t, or def if absent

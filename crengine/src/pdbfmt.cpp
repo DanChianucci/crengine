@@ -393,8 +393,9 @@ public:
 //                         IDXT table at the end of the record
 //   [.. +ncncx]           CNCX records: a pool of <vwi length><utf-8 string>
 //                         holding all entry titles
-// The INDX/TAGX/IDXT parsing itself lives in mobi::readIndex() (mobiutil.cpp);
-// PDBFile::readMobiToc() further below picks the TOC fields out of its entries.
+// The INDX/TAGX/IDXT parsing itself is shared with the KF8 importer
+// (mobi::readIndex(), in mobiutil.cpp); PDBFile::readMobiToc() further below
+// picks the TOC fields out of its entries.
 // Each entry starts with a <vwi len><ident string>, followed by control
 // bytes (as many as TAGX says), then vwi-encoded values for the tags whose
 // control bits are set. For the TOC ("NCX") index, the interesting tags are:

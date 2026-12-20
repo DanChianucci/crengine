@@ -2,7 +2,7 @@
 
    CoolReader Engine
 
-   mobiutil.cpp: helpers for the Mobipocket importer
+   mobiutil.cpp: helpers shared by the Mobipocket and KF8 importers
 
    Text record decompression (PalmDOC, HUFF/CDIC), trailing entries,
    and INDX index parsing.
@@ -343,6 +343,16 @@ bool readIndex( const RecordReader & readRecord, u32 idx,
         CRLog::trace("MOBI TOC: TAGX section declares more than %d tag entries (firstEntryOff=%u); extra entries ignored",
                 (int)tagxTags.size(), firstEntryOffset);
 
+    // ORDT: a table mapping label bytes to characters, which some indexes with
+    // non-latin labels have (its size, and the offset of its 16-bit version)
+    std::vector<u32> ordt;
+    u32 ordtSize = be32(hdr, 0xA8);
+    u32 ordtOffset = be32(hdr, 0xB0);
+    if ( ordtSize > 0 && ordtSize <= 0x10000 && startsWith(hdr, ordtOffset, "ORDT") ) {
+        for ( u32 k = 0; k < ordtSize; k++ )
+            ordt.push_back(be16(hdr, (size_t)ordtOffset + 4 + 2 * k));
+    }
+
     // CTOC/CNCX: pool of <vwi length><string>, referenced by offset (+ 0x10000 per record)
     for ( u32 k = 0; k < nstrings; k++ ) {
         std::string c;
@@ -380,11 +390,16 @@ bool readIndex( const RecordReader & readRecord, u32 idx,
             size_t end = j + 1 < entryCount ? be16(r, (size_t)idxtOffset + 4 + 2 * (j + 1)) : idxtOffset;
             if ( end <= start || end > r.size() )
                 continue;
-            // <1-byte length><label> (skipped)
+            // <1-byte length><label>
             size_t labelLength = (uint8_t)r[start];
             if ( start + 1 + labelLength + controlByteCount > end )
                 continue;
             IndexEntry entry;
+            for ( size_t k = 0; k < labelLength; k++ ) {
+                uint8_t b = (uint8_t)r[start + 1 + k];
+                u32 ch = b < ordt.size() ? ordt[b] : b;
+                entry.label += ch < 0x80 ? (char)ch : '?';
+            }
             size_t pos = readTagMap(r, tagxTags, controlByteCount, start + 1 + labelLength, end, entry);
             if ( pos < end )
                 CRLog::trace("MOBI TOC: index entry %u has %d unconsumed trailing byte(s)", j, (int)(end - pos));

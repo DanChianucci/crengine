@@ -35,6 +35,7 @@ if ( NOT ${GUI} STREQUAL FB2PROPS )
     src/hist.cpp      
     src/chmfmt.cpp     
     src/epubfmt.cpp     
+    src/kf8fmt.cpp
     src/mobiutil.cpp
     src/pdbfmt.cpp     
     src/wordfmt.cpp     
