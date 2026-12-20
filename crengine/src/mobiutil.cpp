@@ -111,41 +111,26 @@ bool readVwi( const uint8_t * data, size_t size, size_t & pos, u32 & value ) {
 size_t trimTrailingEntries( const char * data, size_t size, u32 extraFlags ) {
     const uint8_t * d = (const uint8_t *)data;
     size_t end = size;
-    for ( u32 flag = 0x8000; flag; flag >>= 1 ) {
+    // Trailing entries (flags 0x2 to 0x8000), each ending with its size,
+    // written backwards: 7 bits per byte from the last one, up to the one
+    // with its top bit set
+    for ( u32 flag = 0x8000; flag > 1; flag >>= 1 ) {
         if ( !(extraFlags & flag) )
             continue;
-        if ( end == 0 )
-            break;
-        u32 n = d[end-1];
-        if ( flag == 1 ) {
-            // Multibyte overlap: drop the count byte, then the bytes of the
-            // character continued in the next record
-            n &= 3;
-            end--;
-            //CRLog::trace("block %d: removing %d bytes of multibyte character", index, n);
-            for ( u32 i = n; i > 0 && end > 0; i-- ) {
-                uint8_t b = d[end-1];
-                if ( !(b & 0x80) )
-                    break;
-                end--;
-                if ( (b & 0xC0) != 0x80 )
-                    break;
-            }
-        } else {
-            // Trailing entry, ending with its size, written backwards: 7 bits
-            // per byte from the last one, up to the one with its top bit set
-            n = 0;
-            for ( u32 shift = 0, i = end; i > 0 && shift < 28; shift += 7 ) {
-                uint8_t b = d[--i];
-                n |= (u32)(b & 0x7F) << shift;
-                if ( b & 0x80 )
-                    break;
-            }
-            if ( n > 0 && end >= n ) {
-                //CRLog::trace("block %d: removing %d bytes of extra data type %d", index, n, flag);
-                end -= n;
-            }
+        u32 n = 0;
+        for ( u32 shift = 0, i = end; i > 0 && shift < 28; shift += 7 ) {
+            uint8_t b = d[--i];
+            n |= (u32)(b & 0x7F) << shift;
+            if ( b & 0x80 )
+                break;
         }
+        end = n > end ? 0 : end - n;
+    }
+    // Multibyte overlap (flag 0x1): the bytes of a character continued in
+    // the next record, then their count (in the low 2 bits of the last byte)
+    if ( (extraFlags & 1) && end > 0 ) {
+        size_t n = (d[end-1] & 3) + 1;
+        end = n > end ? 0 : end - n;
     }
     return end;
 }
