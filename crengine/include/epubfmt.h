@@ -9,6 +9,10 @@ bool DetectEpubFormat( LVStreamRef stream );
 bool ImportEpubDocument( LVStreamRef stream, ldomDocument * doc, LVDocViewCallback * progressCallback,
     CacheLoadingCallback * formatCallback, bool metadataOnly = false,
     const elem_def_t * node_scheme=NULL, const attr_def_t * attr_scheme=NULL, const ns_def_t * ns_scheme=NULL);
+/// Same as ImportEpubDocument(), for an already opened container (an EPUB zip, or an in-memory one)
+bool ImportEpubContainer( LVContainerRef arc, ldomDocument * doc, LVDocViewCallback * progressCallback,
+    CacheLoadingCallback * formatCallback, bool metadataOnly = false,
+    const elem_def_t * node_scheme=NULL, const attr_def_t * attr_scheme=NULL, const ns_def_t * ns_scheme=NULL);
 lString32 EpubGetRootFilePath( LVContainerRef m_arc );
 LVStreamRef GetEpubCoverpage(LVContainerRef arc);
 

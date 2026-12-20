@@ -34,6 +34,7 @@ set(CRE_SRCS
     crengine/src/fb3fmt.cpp
     crengine/src/hist.cpp
     crengine/src/hyphman.cpp
+    crengine/src/kf8fmt.cpp
     crengine/src/lstridmap.cpp
     crengine/src/lvdocview.cpp
     crengine/src/lvdrawbuf.cpp
@@ -52,6 +53,7 @@ set(CRE_SRCS
     crengine/src/lvtinydom.cpp
     crengine/src/lvxml.cpp
     crengine/src/mathml.cpp
+    crengine/src/mobiutil.cpp
     crengine/src/mdfmt.cpp
     crengine/src/odtfmt.cpp
     crengine/src/odxutil.cpp

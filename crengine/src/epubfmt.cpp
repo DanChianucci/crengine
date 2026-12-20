@@ -1048,7 +1048,14 @@ bool ImportEpubDocument( LVStreamRef stream, ldomDocument * m_doc, LVDocViewCall
     LVContainerRef arc = LVOpenArchieve( stream );
     if ( arc.isNull() )
         return false; // not a ZIP archive
+    return ImportEpubContainer( arc, m_doc, progressCallback, formatCallback, metadataOnly,
+                                node_scheme, attr_scheme, ns_scheme );
+}
 
+bool ImportEpubContainer( LVContainerRef arc, ldomDocument * m_doc, LVDocViewCallback * progressCallback,
+            CacheLoadingCallback * formatCallback, bool metadataOnly,
+            const elem_def_t * node_scheme, const attr_def_t * attr_scheme, const ns_def_t * ns_scheme )
+{
     // check root media type
     lString32 rootfilePath = EpubGetRootFilePath(arc);
     if ( rootfilePath.empty() )

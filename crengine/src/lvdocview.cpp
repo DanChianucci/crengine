@@ -29,6 +29,7 @@
 #include "../include/chmfmt.h"
 #include "../include/wordfmt.h"
 #include "../include/pdbfmt.h"
+#include "../include/kf8fmt.h"
 #include "../include/fb3fmt.h"
 #include "../include/docxfmt.h"
 #include "../include/odtfmt.h"
@@ -4477,8 +4478,17 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly) {
 
 #if (USE_ZLIB==1)
 
+        // KF8 (AZW3): rebuild the original EPUB-like book in memory (as an
+        // EPUB container), and let the EPUB importer below handle it.
+        LVContainerRef kf8Container;
+        if ( DetectKF8Format(m_stream) ) {
+            CRLog::info("KF8 format detected");
+            kf8Container = ConvertKF8ToContainer(m_stream);
+            // if it failed, the PDB importer will report the error
+        }
+
         doc_format_t pdbFormat = doc_format_none;
-        if ( DetectPDBFormat(m_stream, pdbFormat) ) {
+        if ( kf8Container.isNull() && DetectPDBFormat(m_stream, pdbFormat) ) {
             // PDB
             CRLog::info("PDB format detected");
             createEmptyDocument();
@@ -4510,7 +4520,7 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly) {
         }
 
 
-		if ( DetectEpubFormat( m_stream ) ) {
+		if ( !kf8Container.isNull() || DetectEpubFormat( m_stream ) ) {
 			// EPUB
 			CRLog::info("EPUB format detected");
 			createEmptyDocument();
@@ -4522,7 +4532,11 @@ bool LVDocView::LoadDocument(LVStreamRef stream, bool metadataOnly) {
             updateDocStyleSheet();
             // See epubfmt.cpp's ExtractCoverFilenameFromCoverPageFragment()
             // for why we need to pass fb2_elem_table and such.
-            bool res = ImportEpubDocument( m_stream, m_doc, m_callback, this, metadataOnly, fb2_elem_table, fb2_attr_table, fb2_ns_table );
+            bool res;
+            if ( kf8Container.isNull() )
+                res = ImportEpubDocument( m_stream, m_doc, m_callback, this, metadataOnly, fb2_elem_table, fb2_attr_table, fb2_ns_table );
+            else
+                res = ImportEpubContainer( kf8Container, m_doc, m_callback, this, metadataOnly, fb2_elem_table, fb2_attr_table, fb2_ns_table );
 			if ( !res ) {
 				setDocFormat( doc_format_none );
                 createDefaultDocument( cs32("ERROR: Error reading EPUB format"), cs32("Cannot open document") );
