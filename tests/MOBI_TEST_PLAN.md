@@ -20,7 +20,11 @@ So that they don't only test the importers against the generator's own
 reading of the format, every book is also checked with three independent
 readers: calibre (`ebook-convert`), KindleUnpack and libmobi (`mobitool -e`).
 All three must open them without errors or warnings, and agree word for word
-on their text and on their table of contents:
+on their text and on their table of contents. They must also find the same
+stylesheets and SVG images (compared without their formatting and the names
+they give to other files), and the same images and fonts, byte for byte
+(calibre rewrites stylesheets, and it leaves out the images and fonts the book
+doesn't use, as KindleUnpack does with the thumbnail):
 
 ```sh
 python3 tests/check_mobi_samples.py
@@ -29,9 +33,10 @@ python3 tests/check_mobi_samples.py
 (KindleUnpack and libmobi don't re-anchor the fragments of
 `kf8-insertpos.azw3`, so for that book only calibre is checked, against the
 contents of `kf8-structure.azw3`.) To check crengine's reading as well, give
-`--compare` a folder with its text and table of contents for each book, as
-`<book>.txt` (the words of the body, separated by spaces) and `<book>.toc`
-(one `depth<TAB>title` line per entry).
+`--compare` a folder with what it found in each book: `<book>.txt` (the words
+of the body, separated by spaces), `<book>.toc` (one `depth<TAB>title` line per
+entry) and, for KF8 books, the stylesheets, SVG images, images and fonts of the
+rebuilt book in `<book>.res/`.
 
 To open one in the KOReader emulator, from a KOReader checkout:
 
