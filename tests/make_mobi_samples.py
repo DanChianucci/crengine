@@ -5,7 +5,9 @@ Every file is written from scratch here (no third-party content), and each
 one exercises a specific case of the Mobipocket and KF8 importers:
 
   mobi-control.mobi           MOBI 6 with none of the cases below (a control)
-  mobi-huffcdic.mobi          MOBI 6, HUFF/CDIC compressed text
+  mobi-huffcdic.mobi          MOBI 6, HUFF/CDIC compressed text (variable length
+                              codes, compressed dictionary entries, several
+                              CDIC records)
   kf8-textlength.azw3         KF8, header text length covering flow 0 only
   kf8-structure.azw3          KF8 with skeleton/fragment files, kindle:pos links,
                               an embedded image (also the cover), CSS & SVG
@@ -104,60 +106,147 @@ def eof():
 # ---------------------------------------------------------------- HUFF/CDIC
 
 class HuffCdic:
-    """A HUFF/CDIC dictionary with fixed 8-bit codes.
+    """A HUFF/CDIC dictionary like kindlegen's.
 
-    Codes 0x00-0x7F stand for the ASCII byte itself; codes 0x80-0xFF stand
-    for whole phrases. Code c maps to dictionary entry 255 - c (the decoder
-    computes (maxcode - code) >> (32 - codelen), with maxcode = 0xFF...).
+    The text is split into dictionary entries (single bytes and phrases), and
+    each entry gets a canonical Huffman code from its frequency, so codes have
+    different lengths, some longer than the 8 bits table 1 resolves. Compound
+    phrases are themselves stored compressed, in terms of shorter entries
+    (up to two levels deep), and the dictionary spans several CDIC records of
+    2**bits entries each.
+
+    Decoders look up the top 8 bits of the code in table 1: either the code
+    length and maxcode (when the prefix gives the length, which kindlegen also
+    does for codes longer than 8 bits), or a code length to start from in
+    table 2's mincode and maxcode per length. An entry's index is (maxcode - code) for its
+    length, so codes are assigned from the top down, shortest first.
     """
 
-    def __init__(self, phrases):
-        assert len(phrases) <= 128
-        self.phrases = list(phrases) + [b''] * (128 - len(phrases))
-        # longest first, for greedy matching
-        self.order = sorted((p for p in phrases if p), key=len, reverse=True)
-        self.code = {p: 0x80 + i for i, p in enumerate(self.phrases) if p}
+    def __init__(self, texts, phrases, compound, bits=5):
+        """texts: the text records; phrases: entries stored as is; compound:
+        entries stored compressed, using shorter entries."""
+        self.bits = bits
+        singles = sorted({bytes([b]) for t in list(texts) + phrases + compound for b in t})
+        self.entries = singles + list(phrases) + list(compound)
+        self.compound = set(compound)
+        assert len(set(self.entries)) == len(self.entries)
+        self.order = sorted(self.entries, key=len, reverse=True)
+        # frequencies: in the text, and in the compound entries
+        freq = dict.fromkeys(self.entries, 0)
+        for t in texts:
+            for tok in self.tokenize(t):
+                freq[tok] += 1
+        for c in compound:
+            for tok in self.tokenize(c, shorter_than=len(c)):
+                freq[tok] += 1
+        for c in compound:
+            assert freq[c], f'compound entry {c!r} not used'
+        self.lengths = self.code_lengths({e: max(f, 1) for e, f in freq.items()})
+        assert min(self.lengths.values()) <= 8 < max(self.lengths.values()) <= 16
+        self.assign_codes()
 
-    def entry(self, code):
-        if code < 0x80:
-            return bytes([code])
-        return self.phrases[code - 0x80] or b'?'
+    def tokenize(self, data, shorter_than=None):
+        """Greedy longest match against the entries."""
+        out, i = [], 0
+        while i < len(data):
+            for e in self.order:
+                if (shorter_than is None or len(e) < shorter_than) and data.startswith(e, i):
+                    out.append(e)
+                    i += len(e)
+                    break
+        return out
+
+    @staticmethod
+    def code_lengths(freq):
+        import heapq
+        heap = [(f, n, [e]) for n, (e, f) in enumerate(sorted(freq.items()))]
+        heapq.heapify(heap)
+        lengths = dict.fromkeys(freq, 0)
+        n = len(heap)
+        while len(heap) > 1:
+            f1, _, e1 = heapq.heappop(heap)
+            f2, _, e2 = heapq.heappop(heap)
+            for e in e1 + e2:
+                lengths[e] += 1
+            heapq.heappush(heap, (f1 + f2, n, e1 + e2))
+            n += 1
+        return lengths
+
+    def assign_codes(self):
+        """Canonical codes, from the top of the code space down: the entries
+        of each length get consecutive dictionary indices, shortest first."""
+        maxlen = max(self.lengths.values())
+        by_len = {L: [e for e in self.entries if self.lengths[e] == L] for L in range(1, maxlen + 1)}
+        self.code, self.dictionary, self.table2 = {}, [], [(0, 0)] * 32
+        lo = 1  # lowest code of the previous length
+        for L in range(1, maxlen + 1):
+            hi = 2 * lo - 1
+            n = len(by_len[L])
+            lo = hi - n + 1
+            base = len(self.dictionary)
+            if self.dictionary or n:
+                self.table2[L - 1] = (lo, hi + base)  # mincode, maxcode
+            for k, e in enumerate(by_len[L]):
+                self.code[e] = (hi - k, L)
+                self.dictionary.append(e)
+        assert lo == 0, 'incomplete code'
+        self.maxcode = {L: self.table2[L - 1][1] for L in range(1, maxlen + 1)}
+
+    def table1(self):
+        out = []
+        for prefix in range(256):
+            short = [(c, L) for c, L in self.code.values() if L <= 8 and c == prefix >> (8 - L)]
+            if short:
+                L = short[0][1]
+                out.append((self.maxcode[L] << 8) | 0x80 | L)
+            else:  # the codes with this prefix are longer
+                lens = {L for c, L in self.code.values() if L > 8 and c >> (L - 8) == prefix}
+                L = min(lens)
+                if len(lens) == 1:  # all of the same length: resolved here, as kindlegen does
+                    out.append((self.maxcode[L] << 8) | 0x80 | L)
+                else:  # look them up in table 2, from the shortest
+                    out.append((self.maxcode[L] << 8) | L)
+        return out
 
     def huff_record(self):
-        entries1 = [(255 << 8) | 0x80 | 8] * 256
-        entries2 = [0] * 64
+        t1 = self.table1()
+        t2 = [v for pair in self.table2 for v in pair]
         # Big-endian tables, then the same tables little-endian, as kindlegen
         # writes them (readers such as libmobi expect the whole record).
-        be = struct.pack('>256I', *entries1) + struct.pack('>64I', *entries2)
-        le = struct.pack('<256I', *entries1) + struct.pack('<64I', *entries2)
+        be = struct.pack('>256I', *t1) + struct.pack('>64I', *t2)
+        le = struct.pack('<256I', *t1) + struct.pack('<64I', *t2)
         hdr = b'HUFF' + struct.pack('>IIIII', 0x18, 24, 24 + 1024,
                                     24 + len(be), 24 + len(be) + 1024)
         return hdr + be + le
 
-    def cdic_record(self):
-        entries = [self.entry(255 - i) for i in range(256)]
-        offsets = bytearray()
-        blob = bytearray()
-        base = 2 * 256
-        for e in entries:
-            offsets += struct.pack('>H', base + len(blob))
-            blob += struct.pack('>H', 0x8000 | len(e)) + e  # 0x8000: literal entry
-        return b'CDIC' + struct.pack('>III', 0x10, 256, 8) + bytes(offsets) + bytes(blob)
+    def encode(self, tokens):
+        acc = nbits = 0
+        for t in tokens:
+            c, L = self.code[t]
+            acc = (acc << L) | c
+            nbits += L
+        pad = -nbits % 8  # zero bits: the longest code, longer than 7 bits
+        return (acc << pad).to_bytes((nbits + pad) // 8, 'big')
+
+    def cdic_records(self):
+        records = []
+        per = 1 << self.bits
+        for start in range(0, len(self.dictionary), per):
+            chunk = self.dictionary[start:start + per]
+            offsets, blob = bytearray(), bytearray()
+            for e in chunk:
+                offsets += struct.pack('>H', 2 * len(chunk) + len(blob))
+                if e in self.compound:
+                    data = self.encode(self.tokenize(e, shorter_than=len(e)))
+                    blob += struct.pack('>H', len(data)) + data
+                else:
+                    blob += struct.pack('>H', 0x8000 | len(e)) + e  # 0x8000: stored as is
+            records.append(b'CDIC' + struct.pack('>III', 0x10, len(self.dictionary), self.bits)
+                           + bytes(offsets) + bytes(blob))
+        return records
 
     def compress(self, chunk):
-        out = bytearray()
-        i = 0
-        while i < len(chunk):
-            for p in self.order:
-                if chunk.startswith(p, i):
-                    out.append(self.code[p])
-                    i += len(p)
-                    break
-            else:
-                assert chunk[i] < 0x80, 'HUFF sample text must be ASCII'
-                out.append(chunk[i])
-                i += 1
-        return bytes(out)
+        return self.encode(self.tokenize(chunk))
 
 
 # ---------------------------------------------------------------- INDX (NCX)
@@ -242,21 +331,21 @@ def mobi6_html(title, intro, repeat=6):
 
 
 def build_mobi6(title, intro, *, compression=2, huff=None, ncx_builder=None):
+    """huff: (phrases, compound phrases) for HUFF/CDIC compression."""
     text, offsets = mobi6_html(title, intro)
     chunks = split_text(text)
-    text_recs = []
-    for c in chunks:
-        if compression == 17480:
-            data = huff.compress(c)
-        else:
-            data = palmdoc_literal(c)
-        text_recs.append(data)
+    if huff is not None:
+        huff = HuffCdic(chunks, *huff)
+        text_recs = [huff.compress(c) for c in chunks]
+    else:
+        text_recs = [palmdoc_literal(c) for c in chunks]
     records = [None] + text_recs
     first_non_book = len(records)
     huff_info = (0, 0)
     if huff is not None:
-        huff_info = (len(records), 2)
-        records += [huff.huff_record(), huff.cdic_record()]
+        cdics = huff.cdic_records()
+        huff_info = (len(records), 1 + len(cdics))
+        records += [huff.huff_record()] + cdics
     ncx = NONE
     if ncx_builder is not None:
         ncx = len(records)
@@ -507,15 +596,19 @@ def main():
         ncx_builder=default_ncx)
 
     phrases = [w.encode() for w in (
-        ' the ', ' and ', '</p><p>', '<p>', '</p>', ' of ', ' he ', ' was ', ' his ',
+        ' the ', ' and ', '<p>', '</p>', ' of ', ' he ', ' was ', ' his ',
         ' to ', ' in ', ' a ', 'ing ', 'ed ', ' it', 'The ', ' had ', ' with ',
         ' lamp ', ' sea ', ' ship', ' storm', ' keeper ', 'Chapter ', '<h2>', '</h2>',
         '<mbp:pagebreak/>', 'er ', 'th', 'he', 'in', 'an', 'on', 'es', 'ou')]
+    # stored compressed: in terms of the phrases above, and of each other
+    compound = [w.encode() for w in (
+        '</p><p>', '<h2>Chapter ', '<mbp:pagebreak/><h2>Chapter ',
+        '</p><p>The keeper climbed', ' the night of the great storm. ')]
     files['mobi-huffcdic.mobi'] = build_mobi6(
         'HUFF CDIC Sample',
         'This MOBI 6 file uses HUFF/CDIC compression (type 17480), as some '
         'Amazon-made files do. If you can read this, it was decompressed.',
-        compression=17480, huff=HuffCdic(phrases), ncx_builder=default_ncx)
+        compression=17480, huff=(phrases, compound), ncx_builder=default_ncx)
 
     files['kf8-textlength.azw3'] = build_kf8('KF8 Text Length Sample')
 

@@ -50,7 +50,10 @@ To open one in the KOReader emulator, from a KOReader checkout:
 
 ## 2. HUFF/CDIC compression
 
-The text is compressed with HUFF/CDIC (type 17480), as made by `kindlegen -c2`.
+The text is compressed with HUFF/CDIC (type 17480), as made by `kindlegen -c2`:
+Huffman codes of 3 to 12 bits (so some go past the 8 bits of the first lookup
+table), dictionary entries that are themselves compressed (two levels deep),
+and a dictionary spread over three CDIC records.
 
 | Step | Action | Expected result |
 |------|--------|-----------------|
