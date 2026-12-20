@@ -1,6 +1,7 @@
 #include "crsetup.h"
 
 #include "../include/pdbfmt.h"
+#include "../include/mobiutil.h"
 #include "../include/crtxtenc.h"
 #include <ctype.h>
 
@@ -391,9 +392,8 @@ public:
 //                         IDXT table at the end of the record
 //   [.. +ncncx]           CNCX records: a pool of <vwi length><utf-8 string>
 //                         holding all entry titles
-// The INDX/TAGX/IDXT parsing itself lives in PDBFile::readMobiToc() further
-// below, as it needs access to the record table; only the standalone helpers
-// (vwi decoding, CNCX string decoding) are defined here.
+// The INDX/TAGX/IDXT parsing itself lives in mobi::readIndex() (mobiutil.cpp);
+// PDBFile::readMobiToc() further below picks the TOC fields out of its entries.
 // Each entry starts with a <vwi len><ident string>, followed by control
 // bytes (as many as TAGX says), then vwi-encoded values for the tags whose
 // control bits are set. For the TOC ("NCX") index, the interesting tags are:
@@ -408,34 +408,6 @@ struct MobiTocEntry {
     int level;
     MobiTocEntry() : filepos(0), level(0) {}
 };
-
-// Read a forward-encoded variable-width integer (7 bits per byte, big-endian,
-// last byte has its high bit set). Returns false if the data runs out or the
-// value doesn't fit in 32 bits — a silent truncation would corrupt offsets
-// and lengths.
-static bool readMobiVwi(const lUInt8 * data, int dataSize, int & pos, lUInt32 & value) {
-    value = 0;
-    while (pos < dataSize) {
-        lUInt8 b = data[pos++];
-        lUInt32 v = b & 0x7F;
-        // Exact overflow check: value<<7 | v must stay within 32 bits
-        if (value > (0xFFFFFFFFu - v) >> 7)
-            return false;
-        value = (value << 7) | v;
-        if (b & 0x80)
-            return true;
-    }
-    return false;
-}
-
-static int countSetBits(lUInt32 n) {
-    int c = 0;
-    while (n) {
-        c += n & 1;
-        n >>= 1;
-    }
-    return c;
-}
 
 // Decode a CNCX string (already sliced out of the pool) with the MOBI text
 // encoding (65001 = UTF-8, 1252 = cp1252, other Windows codepages supported).
@@ -916,42 +888,9 @@ private:
 
         if ( _compression==2 ) {
             // PalmDOC
-            int pos = 0;
-            lInt32 b;
-
-            while (pos<srclen) {
-                b = src[pos];
-                pos++;
-                if (b > 0 && b < 9) {
-                    // 1..8 bytes follow
-                    if (pos + b > srclen)
-                        break;
-                    for (int i=0; i<(int)b; i++)
-                        dst.add(src[pos++]);
-                } else if (b < 128) {
-                    // unmodified single byte
-                    dst.add((lUInt8)b);
-                } else if (b >= 0xc0) {
-                    dst.add(' ');
-                    dst.add(b & 0x7f);
-                } else {
-                    if (pos >= srclen)
-                        break;
-                    lUInt32 z = ((b & 0x3f) << 8) + src[pos];
-                    pos++;
-                    int offset = z >> 3;
-                    int size = (z & 7) + 3;
-                    int srcpos = dst.length() - offset;
-                    for (int i = 0; i < size; i++) {
-                        if (srcpos >= 0) {
-                            dst.add(dst[srcpos++]);
-                        } else {
-                            dst.add('?');
-                            //CRLog::trace("wrong offset");
-                        }
-                    }
-                }
-            }
+            std::string out;
+            mobi::palmdocUnpack((const char *)src.get(), src.length(), out);
+            dst.add((const lUInt8 *)out.data(), (int)out.size());
         } else if ( _compression==10 ) {
             // zlib
             /// unpack data from src to dst
@@ -978,44 +917,12 @@ private:
     void removeExtraData(int index, LVArray<lUInt8> & buf) {
         if (index >= _records.length() || !_mobiExtraDataFlags)
             return;
-        for (int flag = 0x8000; flag; flag >>= 1) {
-            if (!(_mobiExtraDataFlags & flag))
-                continue;
-            if (buf.length() == 0)
-                return; // nothing to strip from an empty record
-            lInt32 n = buf[buf.length()-1];
-            if (flag == 1) {
-                n &= 3;
-
-                _records[index].size -= 1;
-                buf.erase(buf.length()-1, 1);
-
-                if (n>0) {
-                    //CRLog::trace("block %d: removing %d bytes of multibyte character", index, n);
-
-                    for (int i=n; i>0; i--) {
-                        n = buf[buf.length() - 1];
-                        if (!(n & 0x80))
-                            break;
-                        buf.erase(buf.length() - 1, 1);
-                        if ((n & 0xC0) != 0x80)
-                            break;
-                    }
-                }
-
-            } else {
-                if (!(n & 0x80)) {
-                    lUInt32 n2 = buf[buf.length()-2];
-                    n = (n & 0x7F) | ((n2 & 0x7F) << 16);
-                } else {
-                    n = n & 0x7F;
-                }
-                if (n > 0 && buf.length() >= n) {
-                    //CRLog::trace("block %d: removing %d bytes of extra data type %d", index, n, flag);
-                    _records[index].size -= n;
-                    buf.erase(buf.length()-n, n);
-                }
-            }
+        int size = (int)mobi::trimTrailingEntries((const char *)buf.get(), buf.length(), _mobiExtraDataFlags);
+        int removed = buf.length() - size;
+        if (removed > 0) {
+            _records[index].size -= removed;
+            buf.erase(size, removed);
+        }
 //            if (n && buf.length() >= n) {
 //                _records[index].size -= n;
 //                buf.erase(buf.length()-n, n);
@@ -1033,7 +940,6 @@ private:
 //                    }
 //                }
 //            }
-        }
     }
 
     bool readRecordNoUnpack(int index, LVArray<lUInt8> * dstbuf) {
@@ -1068,22 +974,6 @@ private:
 
     // --- MOBI TOC (INDX/NCX index) support ---
 
-    // Read a big-endian u32 at byte offset off of an INDX record buffer.
-    static lUInt32 indxWord(LVArray<lUInt8> & r, int off) {
-        if (off < 0 || off + 4 > r.length())
-            return 0;
-        const lUInt8 * p = r.get() + off;
-        return ((lUInt32)p[0] << 24) | ((lUInt32)p[1] << 16) | ((lUInt32)p[2] << 8) | p[3];
-    }
-
-    // Read a big-endian u16 at byte offset off of an INDX record buffer.
-    static lUInt16 indxHalf(LVArray<lUInt8> & r, int off) {
-        if (off < 0 || off + 2 > r.length())
-            return 0;
-        const lUInt8 * p = r.get() + off;
-        return (lUInt16)((p[0] << 8) | p[1]);
-    }
-
 public:
 
     // Parse the INDX records starting at PDB record ncxidx and collect TOC
@@ -1093,201 +983,43 @@ public:
     bool readMobiToc(int ncxidx, lUInt32 encoding, LVPtrVector<MobiTocEntry> & toc) {
         if (ncxidx < 0 || ncxidx + 1 >= _records.length())
             return false;
-        LVArray<lUInt8> hdr;
-        if (!readRecordNoUnpack(ncxidx, &hdr) || hdr.length() < 0xC0)
-            return false;
-        if (hdr[0] != 'I' || hdr[1] != 'N' || hdr[2] != 'D' || hdr[3] != 'X')
-            return false;
-        lUInt32 indxCount = indxWord(hdr, 4 + 5 * 4);  // word 5: number of index records
-        lUInt32 ncncx = indxWord(hdr, 4 + 12 * 4);     // word 12: number of CNCX records
-        lUInt32 tagxOff = indxWord(hdr, 4 + 44 * 4);   // word 44: offset of TAGX section
-        if (indxCount < 1 || indxCount > 0xFFFF || ncncx > 0xFFFF)
-            return false;
-        // Compute in 64-bit: a crafted tagxOff near UINT32_MAX would wrap the
-        // u32 sum and pass the bounds check, leading to OOB reads below.
-        if ((lUInt64)tagxOff + 12 > (lUInt64)hdr.length())
-            tagxOff = 0; // invalid: try the fallback below
-        if (tagxOff == 0 || hdr[tagxOff] != 'T' || hdr[tagxOff+1] != 'A' || hdr[tagxOff+2] != 'G' || hdr[tagxOff+3] != 'X') {
-            // Word 44 can be junk on some files; KindleUnpack instead starts
-            // the TAGX section at the INDX header-length field (word 0).
-            // Retry with that before giving up (as calibre's
-            // get_tag_section_start() does with its own fallback).
-            lUInt32 alt = indxWord(hdr, 4);
-            if (alt != tagxOff && (lUInt64)alt + 12 <= (lUInt64)hdr.length()
-                    && hdr[alt] == 'T' && hdr[alt+1] == 'A' && hdr[alt+2] == 'G' && hdr[alt+3] == 'X')
-                tagxOff = alt;
-            else
+        mobi::RecordReader reader = [this](mobi::u32 index, std::string & data) {
+            LVArray<lUInt8> buf;
+            if (index >= (mobi::u32)_records.length() || !readRecordNoUnpack((int)index, &buf))
                 return false;
-        }
-        lUInt32 firstEntryOff = indxWord(hdr, tagxOff + 4);
-        lUInt32 controlByteCount = indxWord(hdr, tagxOff + 8);
-        if (controlByteCount < 1 || controlByteCount > 32)
+            data.assign((const char *)buf.get(), buf.length());
+            return true;
+        };
+        std::vector<mobi::IndexEntry> entries;
+        std::map<mobi::u32, std::string> cncx;
+        if (!mobi::readIndex(reader, (mobi::u32)ncxidx, entries, cncx))
             return false;
-        // TAGX entries: 4 bytes each (tag, num_of_values, bitmask, eof),
-        // from offset 12 to firstEntryOff within the TAGX section.
-        // (64-bit sum: firstEntryOff is attacker-controlled and could wrap a u32 sum.)
-        if (firstEntryOff <= 12 || (lUInt64)tagxOff + firstEntryOff > (lUInt64)hdr.length())
-            return false;
-        struct TagxTag { lUInt8 tag; lUInt8 numOfValues; lUInt8 bitmask; lUInt8 eof; };
-        TagxTag tagxTags[64];
-        int tagxTagCount = 0;
-        for (lUInt32 i = 12; i + 4 <= firstEntryOff && tagxTagCount < 64; i += 4) {
-            const lUInt8 * p = hdr.get() + tagxOff + i;
-            tagxTags[tagxTagCount].tag = p[0];
-            tagxTags[tagxTagCount].numOfValues = p[1];
-            tagxTags[tagxTagCount].bitmask = p[2];
-            tagxTags[tagxTagCount].eof = p[3];
-            tagxTagCount++;
-        }
-        if (12 + 4 * (lUInt64)tagxTagCount < firstEntryOff)
-            CRLog::trace("MOBI TOC: TAGX section declares more than %d tag entries (firstEntryOff=%u); extra entries ignored",
-                    tagxTagCount, firstEntryOff);
-
-        // CNCX records: pool of <vwi len><string> entries. Build offset->string map.
-        LVHashTable<lUInt32, lString32> cncxMap(1024);
-        for (lUInt32 k = 0; k < ncncx; k++) {
-            int recIdx = ncxidx + 1 + indxCount + k;
-            if (recIdx >= _records.length())
-                break;
-            LVArray<lUInt8> cn;
-            if (!readRecordNoUnpack(recIdx, &cn))
-                break;
-            lUInt32 base = k * 0x10000;
-            int p = 0;
-            while (p < cn.length()) {
-                lUInt32 len;
-                int lenStart = p;
-                // Unsigned compare: a crafted 5-byte vwi can exceed INT_MAX.
-                if (!readMobiVwi(cn.get(), cn.length(), p, len) || len > (lUInt32)(cn.length() - p))
-                    break;
-                cncxMap.set(base + lenStart, decodeMobiCncxString(cn.get() + p, len, encoding));
-                p += len;
+        for (size_t j = 0; j < entries.size(); j++) {
+            const mobi::IndexEntry & e = entries[j];
+            // tag 1 = filepos, tag 3 = title offset in CNCX, tag 4 = level
+            lUInt32 filepos = e.tag(1);
+            if (filepos == mobi::NONE)
+                continue;
+            lString32 title;
+            lUInt32 titleOff = e.tag(3);
+            if (titleOff != mobi::NONE) {
+                std::map<mobi::u32, std::string>::const_iterator it = cncx.find(titleOff);
+                if (it != cncx.end())
+                    title = decodeMobiCncxString((const lUInt8 *)it->second.data(), (int)it->second.size(), encoding);
+                else
+                    CRLog::trace("MOBI TOC: index entry %u title offset %u not found in CNCX pool; entry skipped", (unsigned)j, titleOff);
             }
-        }
-
-        // Index records: entries listed in the IDXT table at the end.
-        for (lUInt32 ri = 0; ri < indxCount; ri++) {
-            int recIdx = ncxidx + 1 + ri;
-            if (recIdx >= _records.length())
-                break;
-            LVArray<lUInt8> r;
-            if (!readRecordNoUnpack(recIdx, &r) || r.length() < 12)
+            if (title.empty()) {
+                // Skip blank TOC row (children, if any, will attach to this entry's parent).
                 continue;
-            if (r[0] != 'I' || r[1] != 'N' || r[2] != 'D' || r[3] != 'X')
-                break;
-            lUInt32 idxtOff = indxWord(r, 4 + 4 * 4); // word 4: offset of IDXT section
-            lUInt32 entryCount = indxWord(r, 4 + 5 * 4); // word 5: number of entries
-            // Cap entryCount (consistent with the other caps) and compute the
-            // table end in 64-bit: a crafted entryCount >= 0x80000000 would
-            // wrap the u32 sum and pass the bounds check.
-            if (entryCount > 0xFFFF)
-                continue;
-            if ((lUInt64)idxtOff + 4 + 2 * (lUInt64)entryCount > (lUInt64)r.length())
-                continue;
-            if (r[idxtOff] != 'I' || r[idxtOff+1] != 'D' || r[idxtOff+2] != 'X' || r[idxtOff+3] != 'T')
-                continue;
-            // Entry start offsets from the IDXT table; the last entry ends at IDXT.
-            for (lUInt32 j = 0; j < entryCount; j++) {
-                int start = indxHalf(r, idxtOff + 4 + 2 * j);
-                int end = (j + 1 < entryCount) ? indxHalf(r, idxtOff + 4 + 2 * (j + 1)) : idxtOff;
-                if (start < 0 || end <= start || end > r.length())
-                    continue;
-                const lUInt8 * rec = r.get() + start;
-                int recSize = end - start;
-                int pos = 0;
-                // Entry ident: <1-byte length><string> (unused for the TOC, skip it)
-                if (pos >= recSize)
-                    continue;
-                lUInt32 identLen = rec[pos++];
-                if (pos + (lUInt64)identLen > (lUInt64)recSize)
-                    continue;
-                pos += identLen;
-                // Control bytes
-                if (pos + (lUInt64)controlByteCount > (lUInt64)recSize)
-                    continue;
-                lUInt8 controlBytes[32] = { 0 };
-                memcpy(controlBytes, rec + pos, controlByteCount);
-                pos += controlByteCount;
-                // Tag values
-                lUInt32 filepos = 0;
-                lUInt32 titleOff = (lUInt32)-1;
-                int level = 0;
-                bool haveFilepos = false;
-                // Dispatch a decoded tag value to the TOC entry fields:
-                // tag 1 = filepos, tag 3 = title offset in CNCX, tag 4 = level.
-                auto assignTagValue = [&](lUInt8 tag, lUInt32 val) {
-                    if (tag == 1 && !haveFilepos) { filepos = val; haveFilepos = true; }
-                    else if (tag == 3 && titleOff == (lUInt32)-1) titleOff = val;
-                    else if (tag == 4) level = (int)val;
-                };
-                int cbIndex = 0;
-                for (int t = 0; t < tagxTagCount; t++) {
-                    const TagxTag & tg = tagxTags[t];
-                    if (cbIndex >= (int)controlByteCount)
-                        break;
-                    if (tg.eof == 0x01) {
-                        cbIndex++; // header-terminating entry: consume one control byte
-                        continue;
-                    }
-                    lUInt32 masked = controlBytes[cbIndex] & tg.bitmask;
-                    if (masked == 0)
-                        continue; // tag not present
-                    int valueCount = 0;
-                    int valueBytes = -1; // or byte-length of the value list
-                    if (masked == tg.bitmask && countSetBits(tg.bitmask) > 1) {
-                        // All bits set and multi-bit mask: a vwi byte-length follows
-                        lUInt32 vb;
-                        if (!readMobiVwi(rec, recSize, pos, vb))
-                            break;
-                        valueBytes = vb;
-                    } else {
-                        // Shift to get the count value from the masked bits
-                        lUInt32 mask = tg.bitmask, v = masked;
-                        while (mask && !(mask & 1)) {
-                            mask >>= 1;
-                            v >>= 1;
-                        }
-                        valueCount = (masked == tg.bitmask && countSetBits(tg.bitmask) == 1) ? 1 : (int)v;
-                    }
-                    // Read the values
-                    if (valueBytes >= 0) {
-                        int total = 0;
-                        while (total < valueBytes) {
-                            lUInt32 val;
-                            int before = pos;
-                            if (!readMobiVwi(rec, recSize, pos, val))
-                                break;
-                            total += pos - before;
-                            assignTagValue(tg.tag, val);
-                        }
-                    } else {
-                        for (int n = 0; n < valueCount * tg.numOfValues; n++) {
-                            lUInt32 val;
-                            if (!readMobiVwi(rec, recSize, pos, val))
-                                break;
-                            assignTagValue(tg.tag, val);
-                        }
-                    }
-                }
-                if (pos < recSize)
-                    CRLog::trace("MOBI TOC: index entry %u has %d unconsumed trailing byte(s)", j, recSize - pos);
-                if (!haveFilepos)
-                    continue;
-                lString32 title;
-                if (titleOff != (lUInt32)-1) {
-                    if (!cncxMap.get(titleOff, title))
-                        CRLog::trace("MOBI TOC: index entry %u title offset %u not found in CNCX pool; entry skipped", j, titleOff);
-                }
-                if (title.empty()) {
-                    // Skip blank TOC row (children, if any, will attach to this entry's parent).
-                    continue;
-                }
-                MobiTocEntry * entry = new MobiTocEntry();
-                entry->filepos = filepos;
-                entry->level = level;
-                entry->title = title;
-                toc.add(entry);
             }
+            MobiTocEntry * entry = new MobiTocEntry();
+            entry->filepos = filepos;
+            // (the last value, if there are several)
+            std::map< mobi::u32, std::vector<mobi::u32> >::const_iterator lv = e.tags.find(4);
+            entry->level = lv != e.tags.end() && !lv->second.empty() ? (int)lv->second.back() : 0;
+            entry->title = title;
+            toc.add(entry);
         }
         return toc.length() > 0;
     }

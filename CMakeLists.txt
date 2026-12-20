@@ -52,6 +52,7 @@ set(CRE_SRCS
     crengine/src/lvtinydom.cpp
     crengine/src/lvxml.cpp
     crengine/src/mathml.cpp
+    crengine/src/mobiutil.cpp
     crengine/src/mdfmt.cpp
     crengine/src/odtfmt.cpp
     crengine/src/odxutil.cpp
